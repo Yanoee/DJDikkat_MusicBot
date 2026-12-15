@@ -6,34 +6,30 @@
  * website: warm dark, blue accent, square corners, film grain.
  * Author: Yanoee
  ************************************************************/
-import { createCanvas, loadImage } from '@napi-rs/canvas';
+import { createCanvas } from '@napi-rs/canvas';
 import type { Image, SKRSContext2D } from '@napi-rs/canvas';
 import { C, MONO, SANS, fit } from './np-image.ts';
+import { decodeCapped, fetchImageBytes } from '../lib/image-fetch.ts';
 
 const FETCH_TIMEOUT_MS = 4000;
 const MAX_IMAGE_BYTES = 6 * 1024 * 1024;
 
 /**
  * Loads an image for a card. Admin-supplied URLs must be https on a real host name
- * (no IPs, no localhost) so the bot can't be pointed at its own machine.
+ * (no IPs, no localhost) so the bot can't be pointed at its own machine; the body is
+ * capped while it streams and the picture's size is checked before it is decoded.
  */
 export async function loadRemote(url: string | null): Promise<Image | null> {
   if (!url) return null;
   try {
-    const u = new URL(url);
-    if (u.protocol !== 'https:' || u.hostname === 'localhost' || /^[\d.]+$|:/.test(u.hostname)) return null;
-    const res = await fetch(u, { signal: AbortSignal.timeout(FETCH_TIMEOUT_MS), redirect: 'error' });
-    if (!res.ok || !(res.headers.get('content-type') ?? '').startsWith('image/')) return null;
-    if (Number(res.headers.get('content-length') ?? 0) > MAX_IMAGE_BYTES) return null;
-    const buf = Buffer.from(await res.arrayBuffer());
-    return buf.length > MAX_IMAGE_BYTES ? null : await loadImage(buf);
+    return await decodeCapped(await fetchImageBytes(url, { timeoutMs: FETCH_TIMEOUT_MS, maxBytes: MAX_IMAGE_BYTES, imageType: true }));
   } catch {
     return null;
   }
 }
 
 /** Film grain, like the website background. */
-function grain(ctx: SKRSContext2D, w: number, h: number, amount = 0.05): void {
+export function grain(ctx: SKRSContext2D, w: number, h: number, amount = 0.05): void {
   for (let i = 0; i < (w * h) / 90; i++) {
     ctx.fillStyle = Math.random() < 0.5 ? `rgba(255,255,255,${amount})` : `rgba(0,0,0,${amount * 1.6})`;
     ctx.fillRect(Math.random() * w, Math.random() * h, 1.5, 1.5);
@@ -47,7 +43,7 @@ function cover(ctx: SKRSContext2D, img: Image, x: number, y: number, w: number, 
   ctx.drawImage(img, (img.width - sw) / 2, (img.height - sh) / 2, sw, sh, x, y, w, h);
 }
 
-function glow(ctx: SKRSContext2D, x: number, y: number, r: number, color: string, alpha: number): void {
+export function glow(ctx: SKRSContext2D, x: number, y: number, r: number, color: string, alpha: number): void {
   const g = ctx.createRadialGradient(x, y, 0, x, y, r);
   g.addColorStop(0, hexAlpha(color, alpha));
   g.addColorStop(1, hexAlpha(color, 0));
@@ -55,7 +51,7 @@ function glow(ctx: SKRSContext2D, x: number, y: number, r: number, color: string
   ctx.fillRect(x - r, y - r, r * 2, r * 2);
 }
 
-function hexAlpha(hex: string, alpha: number): string {
+export function hexAlpha(hex: string, alpha: number): string {
   const n = parseInt(hex.slice(1), 16);
   return `rgba(${(n >> 16) & 255},${(n >> 8) & 255},${n & 255},${alpha})`;
 }
@@ -160,9 +156,9 @@ export async function renderWelcome(card: WelcomeImage): Promise<Buffer> {
 
 // ── Support banner (weekly reminder) ──────────────────────
 
-const PINK = '#e8559a', PINK_HOT = '#ff7ab8';
+export const PINK = '#e8559a', PINK_HOT = '#ff7ab8';
 
-function heart(ctx: SKRSContext2D, x: number, y: number, s: number, fill: string, angle = 0): void {
+export function heart(ctx: SKRSContext2D, x: number, y: number, s: number, fill: string, angle = 0): void {
   ctx.save();
   ctx.translate(x, y);
   ctx.rotate(angle);

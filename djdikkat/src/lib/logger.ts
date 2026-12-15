@@ -8,7 +8,7 @@
 import { inspect } from 'node:util';
 import fs from 'node:fs';
 import { dirname, join } from 'node:path';
-import { execFileSync } from 'node:child_process';
+import { execFile } from 'node:child_process';
 import type { Client } from 'discord.js';
 import { config } from '../config.ts';
 import { currentRequestId } from './trace.ts';
@@ -56,13 +56,23 @@ function writeFile(line: string): void {
   _logStream.write(line.replace(ANSI_RE, '') + '\n');
   if (++_writeCount % 100 === 0) {
     try {
-      if (fs.statSync(LOG_FILE).size > LOG_MAX) {
-        _logStream.end();
-        _logStream = null;
-        archiveNow(); // same zip-archive path as a restart
-      }
+      if (fs.statSync(LOG_FILE).size > LOG_MAX) rotate();
     } catch {}
   }
+}
+
+/**
+ * Moves the full bot.log aside while it is still open: the old stream keeps writing into the
+ * renamed file, so lines it still holds aren't lost, and it is zipped only once that stream
+ * has closed. The next line opens a fresh bot.log.
+ */
+function rotate(): void {
+  const old = _logStream;
+  _logStream = null;
+  const archived = moveToArchive();
+  if (!old) { if (archived) zipArchived(archived); return; }
+  old.once('close', () => { if (archived) zipArchived(archived); });
+  old.end();
 }
 
 const pad = (n: number) => String(n).padStart(2, '0');
@@ -118,19 +128,29 @@ function pruneArchive(): void {
 }
 
 // The single way a log file ever leaves: renamed into logs/ and zipped.
-// `zip -jm` deletes the source only on success, so a missing zip binary
+// The rename is instant; the zip runs in the background (never blocking the
+// bot). `zip -jm` deletes the source only on success, so a missing zip binary
 // leaves the plain .log archived instead of losing it.
-function archiveNow(): void {
+function moveToArchive(): string | null {
   try {
-    if (!fs.existsSync(LOG_FILE) || fs.statSync(LOG_FILE).size === 0) return;
+    if (!fs.existsSync(LOG_FILE) || fs.statSync(LOG_FILE).size === 0) return null;
     fs.mkdirSync(ARCHIVE_DIR, { recursive: true });
-    const archived = join(ARCHIVE_DIR, `bot-${stamp()}.log`);
+    let archived = join(ARCHIVE_DIR, `bot-${stamp()}.log`);
+    for (let n = 2; fs.existsSync(archived) || fs.existsSync(`${archived}.zip`); n++) archived = join(ARCHIVE_DIR, `bot-${stamp()}-${n}.log`);
     fs.renameSync(LOG_FILE, archived);
-    try { execFileSync('zip', ['-jmq', `${archived}.zip`, archived], { stdio: 'ignore' }); } catch {}
-    pruneArchive();
-  } catch {}
+    return archived;
+  } catch {
+    return null;
+  }
 }
-archiveNow();
+
+function zipArchived(archived: string): void {
+  execFile('zip', ['-jmq', `${archived}.zip`, archived], () => pruneArchive());
+}
+
+// Once at module load, before anything writes a line.
+const previousRun = moveToArchive();
+if (previousRun) zipArchived(previousRun);
 
 /**
  * Truncates bot.log in place (safe with the append-mode stream open —
@@ -157,9 +177,11 @@ export function formatUptime(seconds: number): string {
 }
 
 export function startHeartbeat(client: Client, getActiveVoiceCount: () => number): void {
+  const mb = (bytes: number) => Math.round(bytes / 1024 / 1024);
   setInterval(() => {
-    const mem = Math.round(process.memoryUsage().rss / 1024 / 1024);
-    const line = `${ts()} 💓 ${getActiveVoiceCount()} playing  •  ${client.guilds.cache.size} guilds  •  ${mem}MB  •  up ${formatUptime(process.uptime())}`;
+    const m = process.memoryUsage();
+    const memory = `${mb(m.rss)}MB (heap ${mb(m.heapUsed)}/${mb(m.heapTotal)} MB, ext ${mb(m.external)} MB)`;
+    const line = `${ts()} 💓 ${getActiveVoiceCount()} playing  •  ${client.guilds.cache.size} guilds  •  ${memory}  •  up ${formatUptime(process.uptime())}`;
     _log(line);
     writeFile(line);
   }, 10 * 60 * 1000);

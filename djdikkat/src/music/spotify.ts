@@ -110,18 +110,33 @@ export async function followShortLink(
 const SPOTIFY_SHORT = new Set(['spotify.link', 'spotify.app.link']);
 const SPOTIFY_PAGES = new Set(['open.spotify.com', 'play.spotify.com']);
 
+/** When Spotify lets us back in (epoch ms); see createSpotifyClient. */
+export interface SpotifyBlock { until: number }
+
+/**
+ * One ban for every client the bot runs (/play's and trivia's): they share an
+ * app id, so a 429 for one is a 429 for all, and knocking from the other one
+ * only makes Spotify extend it.
+ */
+export const sharedSpotifyBlock: SpotifyBlock = { until: 0 };
+
 export interface SpotifyDeps {
   fetch: typeof fetch;
   sleep: (ms: number) => Promise<void>;
   now: () => number;
   credentials: () => { clientId: string; clientSecret: string };
+  /** Where the rate-limit ban is kept: sharedSpotifyBlock for the bot's clients, a fresh one per client otherwise (tests). */
+  block: SpotifyBlock;
+  /** false = never wait: no retries, no waiting out a Retry-After (trivia, which must stay fast). */
+  retry: boolean;
 }
 
-const defaultDeps: SpotifyDeps = {
+const defaultDeps: Omit<SpotifyDeps, 'block'> = {
   fetch: (input, init) => fetch(input, init),
   sleep: ms => new Promise(done => setTimeout(done, ms)),
   now: () => Date.now(),
-  credentials: () => config.spotify
+  credentials: () => config.spotify,
+  retry: true
 };
 
 /** HTTP status, or 0 for a network error / timeout. */
@@ -150,16 +165,19 @@ function retryAfterMs(res: Response, now: number): number | null {
  * tests build their own with a fake fetch.
  */
 export function createSpotifyClient(overrides: Partial<SpotifyDeps> = {}) {
-  const deps: SpotifyDeps = { ...defaultDeps, ...overrides };
+  const deps: SpotifyDeps = { ...defaultDeps, block: { until: 0 }, ...overrides };
   let token: { value: string; expiresAt: number } | null = null;
   let tokenRequest: Promise<string> | null = null;
   // After a long 429 Spotify keeps extending the ban if we keep knocking,
   // so until it's over requests fail here without touching the network.
-  let blockedUntil = 0;
+  const block = deps.block;
 
   const rateLimited = (waitMs: number): UserError => {
-    blockedUntil = Math.max(blockedUntil, deps.now() + waitMs);
-    console.warn(`[SPOTIFY] rate limited for ${Math.ceil(waitMs / 1000)}s`);
+    const until = deps.now() + waitMs;
+    if (until > block.until) {
+      block.until = until;
+      console.warn(`[SPOTIFY] rate limited for ${Math.ceil(waitMs / 1000)}s`);
+    }
     return new UserError('search.spotify_busy');
   };
 
@@ -174,7 +192,14 @@ export function createSpotifyClient(overrides: Partial<SpotifyDeps> = {}) {
     let attempt = 0;
     let waits429 = 0;
     for (;;) {
-      if (blockedUntil > deps.now()) throw rateLimited(blockedUntil - deps.now());
+      const blocked = block.until - deps.now();
+      if (blocked > 0) {
+        // A short ban (another client's short Retry-After) is waited out like our own would be.
+        if (!deps.retry || blocked > MAX_429_WAIT || waits429 >= MAX_429_RETRIES || deps.now() - started + blocked > DEADLINE) throw rateLimited(blocked);
+        waits429 += 1;
+        await deps.sleep(blocked);
+        continue;
+      }
       let failure: HttpFailure;
       try {
         const res = await deps.fetch(url, { ...init(), signal: AbortSignal.timeout(TIMEOUT) });
@@ -188,7 +213,7 @@ export function createSpotifyClient(overrides: Partial<SpotifyDeps> = {}) {
 
       if (failure.status === 429) {
         const wait = failure.retryAfterMs ?? 1_000;
-        if (wait > MAX_429_WAIT || waits429 >= MAX_429_RETRIES || elapsed + wait > DEADLINE) throw rateLimited(wait);
+        if (!deps.retry || wait > MAX_429_WAIT || waits429 >= MAX_429_RETRIES || elapsed + wait > DEADLINE) throw rateLimited(wait);
         waits429 += 1;
         await deps.sleep(wait);
         continue;
@@ -196,7 +221,7 @@ export function createSpotifyClient(overrides: Partial<SpotifyDeps> = {}) {
       const transient = failure.status === 0 || failure.status >= 500;
       attempt += 1;
       const backoff = (BACKOFF[attempt - 1] ?? 0) + Math.floor(Math.random() * 250);
-      if (!transient || attempt >= MAX_ATTEMPTS || elapsed + backoff > DEADLINE) throw failure;
+      if (!transient || !deps.retry || attempt >= MAX_ATTEMPTS || elapsed + backoff > DEADLINE) throw failure;
       console.debug(`[SPOTIFY] ${failure.message} on ${url.split('?')[0]}, retry ${attempt}`);
       await deps.sleep(backoff);
     }
@@ -283,7 +308,12 @@ export function createSpotifyClient(overrides: Partial<SpotifyDeps> = {}) {
    */
   const missingAsEmpty = (err: unknown): null => {
     const status = apiStatus(err);
-    if (status === 404 || status === 400) return null;
+    if (status === 400) {
+      // Usually a malformed id, but also what an API change on Spotify's side looks like: worth a line in the log.
+      console.warn(`[SPOTIFY] HTTP 400 on ${err instanceof AppError ? String(err.context.path) : '?'}`);
+      return null;
+    }
+    if (status === 404) return null;
     throw err;
   };
 
@@ -329,7 +359,7 @@ export function createSpotifyClient(overrides: Partial<SpotifyDeps> = {}) {
   return { resolve, get, getToken };
 }
 
-const client = createSpotifyClient();
+const client = createSpotifyClient({ block: sharedSpotifyBlock });
 
 /** Resolves a Spotify track/album/playlist/artist URL to up to `limit` tracks. */
 export function resolveSpotifyTracks(url: string, limit = 3): Promise<SpotifyTrackSpec[]> {

@@ -16,22 +16,27 @@ import type { Track } from 'shoukaku';
 import { getState, peekState, getActiveVoiceCount, enqueueRequested } from '../music/state.ts';
 import type { GuildState } from '../music/state.ts';
 import {
-  pickNode, ensurePlayer, playNext, togglePause, toggleLoopMode, stopTrack, stopPlayback, clearQueue, resolveLinks, filterCooldown, setAutoplay, setFilter
+  pickNode, ensurePlayer, playNext, togglePause, toggleLoopMode, stopTrack, stopPlayback, clearQueue, resolveLinks, filterCooldown, setFilter, updateAutoplay,
+  refreshAutoplay
 } from '../music/player.ts';
 import { filterSpeed, isFilter } from '../music/filters.ts';
 import { fold, normalizeLink, playlistLink, search, suggest, tracksOf } from '../music/search.ts';
 import type { SuggestSource } from '../music/search.ts';
 import { getGuildMemory, setGuildSettings } from '../services/memory.ts';
 import { totalPlays } from '../services/stats.ts';
+import { publicStats, startGlobalStats } from '../services/global-stats.ts';
 import { setGuildLocale } from '../services/locale.ts';
 import { getMaintenance, maintenanceBlocks } from '../services/config-store.ts';
 import { guildLocale } from '../services/locale.ts';
-import { PANEL_RANK, TEXT_TYPES, VOICE_TYPES, getPermissions, panelLevel, sanitizePanel, sanitizePermissions, savePermissions } from '../services/access.ts';
+import { PANEL_RANK, TEXT_TYPES, VOICE_TYPES, getPermissions, isManager, panelLevel, sanitizePanel, sanitizePermissions, savePermissions } from '../services/access.ts';
 import type { PanelGrant, PanelLevel } from '../services/access.ts';
 import { giveRole, sendAccessRemoved, sendPanelInvite, takeRole } from '../services/panel-invite.ts';
 import { getWelcome, renderCard, sanitizeWelcome, saveWelcome, sendGreeting, welcomeProblem } from '../services/greeting.ts';
-import { CROSSFADE_MAX_S, featureNeeds, getFeatures, getRadio, getTransitions, isJingleUrl, saveFeatures } from '../services/features.ts';
-import type { Radio, Transitions } from '../services/features.ts';
+import {
+  AUTOPLAY_BATCHES, AUTOPLAY_MAX_LENGTHS, AUTOPLAY_NO_REPEAT, AUTOPLAY_STOP_AFTER, AUTOPLAY_STYLES, CROSSFADE_MAX_S,
+  featureNeeds, getFeatures, getRadio, getTransitions, isJingleUrl, saveFeatures
+} from '../services/features.ts';
+import type { Autoplay, Radio, Transitions } from '../services/features.ts';
 import { setTransitions, syncNextTrack } from '../music/transitions.ts';
 import { setRadio, testRadio } from '../music/radio.ts';
 import { noteRejected } from '../music/autoplay.ts';
@@ -40,7 +45,7 @@ import { buildSetupCard } from '../ui/setup-card.ts';
 import { upsertController } from '../ui/player-card.ts';
 import { renderNowPlaying } from '../ui/np-image.ts';
 import { UserError, logError } from '../lib/errors.ts';
-import { isLocale } from '../i18n/index.ts';
+import { isLocale, toLocale } from '../i18n/index.ts';
 import type { MessageKey } from '../i18n/index.ts';
 import type { QueueTrack } from '../lib/types.ts';
 
@@ -60,7 +65,8 @@ const ERROR_CODES: Partial<Record<MessageKey, string>> = {
   'voice.join_first': 'not_in_voice',
   'voice.join_mine': 'not_in_voice',
   'voice.busy_elsewhere': 'busy_elsewhere',
-  'common.music_server_down': 'bot_offline'
+  'common.music_server_down': 'bot_offline',
+  'voice.leaving': 'voice_leaving'
 };
 
 
@@ -120,11 +126,25 @@ function metaView(client: Client, guild: Guild, viewerId: string) {
     voice: channels(VOICE_TYPES, VOICE_NEEDS),
     membersIntent: client.options.intents.has(GatewayIntentBits.GuildMembers),
     locale: guildLocale(guild.id, guild),
+    // The panel's language tiles: the /language choice (null = Auto) and what Auto gives here.
+    localeChoice: getGuildMemory(guild.id).settings.locale ?? null,
+    discordLocale: toLocale(guild.preferredLocale),
     permissions: getPermissions(guild.id),
     welcome: getWelcome(guild.id),
     cardAccent: getGuildMemory(guild.id).settings.cardAccent,
     maintenance: maintenanceFor(viewerId, guild.id)
   };
+}
+
+/**
+ * The server's own jingle plays to everyone in voice long after it is set, so it is a DJ's call:
+ * Manage Server, or one of the server's DJ roles (none set = Manage Server only). Mirrors
+ * jingleDenial in commands/radio.ts.
+ */
+function mayChangeJingle(member: GuildMember): boolean {
+  if (isManager(member)) return true;
+  const { djRoles } = getPermissions(member.guild.id);
+  return djRoles.some(id => member.roles.cache.has(id));
 }
 
 /** DJ transitions as the panel shows them (same shape as /transitions sets). */
@@ -148,19 +168,48 @@ function stateView(guild: Guild, viewerId = '') {
     filter: state?.filter ?? null,
     speed: filterSpeed(state?.filter ?? null),   // songs run faster / slower with some effects
     autoplay: getFeatures(guild.id).autoplay.enabled,
+    autoplaySettings: getFeatures(guild.id).autoplay,  // same shape /autoplay sets; saved values (not the home 24/7 channel's live ones)
+    autoplayStopped: state?.autoplayStopped ?? false,  // "stop after N" ended it; a person's song restarts it
     transitions: transitionsView(getTransitions(guild.id)),
-    radio: getRadio(guild.id),   // the radio host, same shape /radio sets
+    radio: getFeatures(guild.id).radio,   // the radio host, same shape /radio sets; saved values
     queue: (state?.queue ?? []).map(trackView),
     lastPlayed: state?.lastPlayed ?? null
   };
 }
 
 export function buildPanelRoutes(client: Client<true>) {
+  // The public /stats snapshot: built in the background from here on (once per process).
+  startGlobalStats(client);
+
+  // Short 15 s TTL cache so rapid web-panel clicks do not force a live Discord REST round-trip every time.
+  const ACTOR_TTL_MS = 15_000;
+  const ACTOR_CACHE_MAX = 500;
+  const actorCache = new Map<string, { at: number; member: GuildMember }>();
+  function invalidateActorGuild(guildId: string): void {
+    const prefix = `${guildId}:`;
+    for (const k of actorCache.keys()) if (k.startsWith(prefix)) actorCache.delete(k);
+  }
+
   /** The acting member and their panel level, if it's at least `need` right now. */
   async function actor(guild: Guild, body: Body, need: PanelLevel): Promise<{ member: GuildMember; level: PanelLevel } | null> {
     const userId = str(body.userId, 20);
     if (!/^\d{17,20}$/.test(userId)) return null;
-    const member = await guild.members.fetch(userId).catch(() => null);
+    const key = `${guild.id}:${userId}`;
+    const now = Date.now();
+    const hit = actorCache.get(key);
+    let member: GuildMember | null;
+    if (hit && now - hit.at < ACTOR_TTL_MS) {
+      member = hit.member;
+    } else {
+      member = await guild.members.fetch({ user: userId, force: true }).catch(() => null);
+      if (member) {
+        actorCache.delete(key);
+        actorCache.set(key, { at: now, member });
+        if (actorCache.size > ACTOR_CACHE_MAX) actorCache.delete(actorCache.keys().next().value!);
+      } else {
+        actorCache.delete(key);
+      }
+    }
     const level = member ? panelLevel(member) : null;
     return member && level && PANEL_RANK[level] >= PANEL_RANK[need] ? { member, level } : null;
   }
@@ -173,6 +222,8 @@ export function buildPanelRoutes(client: Client<true>) {
   }
 
   async function enqueue(guild: Guild, member: GuildMember, state: GuildState, tracks: Track[]): Promise<number> {
+    // The search took a moment: the bot may have left (or be leaving) voice since, and a new state replaced this one.
+    if (peekState(guild.id) !== state || state.disconnecting) throw new UserError('voice.leaving');
     const room = MAX_QUEUE - state.queue.length;
     const added = tracks.slice(0, Math.max(0, room));
     enqueueRequested(state, added.map((t): QueueTrack => ({ ...t, requesterId: member.id, requesterTag: member.user.tag })));
@@ -183,7 +234,7 @@ export function buildPanelRoutes(client: Client<true>) {
     return added.length;
   }
 
-  async function act(guild: Guild, member: GuildMember, body: Body): Promise<Reply> {
+  async function act(guild: Guild, member: GuildMember, level: PanelLevel, body: Body): Promise<Reply> {
     const action = str(body.action, 20);
     const state = getState(guild.id);
     state.webActor = { name: member.displayName, at: Date.now() };
@@ -206,6 +257,17 @@ export function buildPanelRoutes(client: Client<true>) {
       case 'clear':
         await clearQueue(guild.id);
         return done();
+      case 'autoplay_refresh': { // "New picks": the queued autoplay songs swapped for new ones (one at a time, 20 s apart)
+        const result = await refreshAutoplay(guild.id);
+        if (result.ok) return done({ removed: result.removed, added: result.added });
+        switch (result.reason) {
+          case 'off': return [409, { error: 'autoplay_off' }];
+          case 'busy': return [429, { error: 'rate_limited', retryAfter: 2 }];
+          case 'cooldown': return [429, { error: 'rate_limited', retryAfter: result.retryAfter ?? 1 }];
+          case 'nothing': return [409, { error: 'nothing_to_refresh' }];
+          default: return [502, { error: 'autoplay_failed' }];
+        }
+      }
       case 'loop':
         if (!state.current) return [409, { error: 'nothing_playing' }];
         await toggleLoopMode(guild.id);
@@ -228,10 +290,50 @@ export function buildPanelRoutes(client: Client<true>) {
         await setFilter(guild.id, name);
         return done();
       }
-      case 'autoplay':
-        if (typeof body.on !== 'boolean') return [400, { error: 'invalid' }];
-        await setAutoplay(guild.id, body.on);
+      case 'autoplay': { // {on} (older panels) and/or any of the Autoplay fields; works while idle too
+        const next: Partial<Autoplay> = {};
+        for (const key of ['on', 'enabled'] as const) {
+          const v = body[key];
+          if (v === undefined) continue;
+          // Both sent but disagreeing: refuse rather than guess which one wins.
+          if (typeof v !== 'boolean' || (next.enabled !== undefined && next.enabled !== v)) return [400, { error: 'invalid' }];
+          next.enabled = v;
+        }
+        if (body.sameLanguage !== undefined) {
+          if (typeof body.sameLanguage !== 'boolean') return [400, { error: 'invalid' }];
+          next.sameLanguage = body.sameLanguage;
+        }
+        // Each choice must be one of the lists in features.ts (numbers must be real JSON numbers).
+        const choice = <T,>(list: readonly T[], v: unknown): T | undefined => list.find(x => x === v);
+        if (body.stopAfter !== undefined) {
+          const n = choice(AUTOPLAY_STOP_AFTER, body.stopAfter);
+          if (n === undefined) return [400, { error: 'invalid' }];
+          next.stopAfter = n;
+        }
+        if (body.batch !== undefined) {
+          const n = choice(AUTOPLAY_BATCHES, body.batch);
+          if (n === undefined) return [400, { error: 'invalid' }];
+          next.batch = n;
+        }
+        if (body.style !== undefined) {
+          const v = choice(AUTOPLAY_STYLES, body.style);
+          if (v === undefined) return [400, { error: 'invalid' }];
+          next.style = v;
+        }
+        if (body.maxLengthMin !== undefined) {
+          const n = choice(AUTOPLAY_MAX_LENGTHS, body.maxLengthMin);
+          if (n === undefined) return [400, { error: 'invalid' }];
+          next.maxLengthMin = n;
+        }
+        if (body.noRepeatH !== undefined) {
+          const n = choice(AUTOPLAY_NO_REPEAT, body.noRepeatH);
+          if (n === undefined) return [400, { error: 'invalid' }];
+          next.noRepeatH = n;
+        }
+        if (!Object.keys(next).length) return [400, { error: 'invalid' }];
+        await updateAutoplay(guild.id, next);
         return done();
+      }
       case 'transitions': { // any of {enabled, crossfadeS, leveling}; works while idle too
         const next: Partial<Transitions> = {};
         if (body.enabled !== undefined) {
@@ -277,6 +379,8 @@ export function buildPanelRoutes(client: Client<true>) {
           const url = body.jingleUrl;
           // null = back to the stock jingles; a link must pass the same host / length check as /radio jingle.
           if (url !== null && !isJingleUrl(url)) return [400, { error: 'invalid' }];
+          // Same rule as /radio jingle (decision 7): below panel level 1 it needs Manage Server or one of the DJ roles.
+          if (PANEL_RANK[level] < PANEL_RANK.full && !mayChangeJingle(member)) return [403, { error: 'forbidden' }];
           next.jingleUrl = url;
         }
         if (!Object.keys(next).length) return [400, { error: 'invalid' }];
@@ -396,7 +500,7 @@ export function buildPanelRoutes(client: Client<true>) {
             const asked = (Array.isArray(rawPanel) ? rawPanel as (Body | null)[] : []).find(r => r?.type === 'user' && r.id === g.id)?.giveRole;
             const roleOk = typeof asked === 'string' ? await giveRole(guild, member, g.id, asked) : null;
             if (roleOk) g.role = asked as string;
-            const target = guild.members.cache.get(g.id);
+            const target = await guild.members.fetch(g.id).catch(() => null);   // the member cache is capped: ask, don't peek
             const ok = target && panelLevel(target) === 'admin' ? null : await sendPanelInvite(guild, g.id, g.level, member.displayName);
             if (ok !== null) g.invite = ok ? 'sent' : 'failed';
             invites.push({ id: g.id, name: g.name ?? g.id, ok, role: roleOk });
@@ -405,6 +509,7 @@ export function buildPanelRoutes(client: Client<true>) {
           removed = [...before.values()].filter(g => !kept.has(g.id));
         }
         savePermissions(guild.id, perms);
+        invalidateActorGuild(guild.id);
         for (const g of removed) {
           if (g.role) await takeRole(guild, g.id, g.role);
           await sendAccessRemoved(guild, g.id);
@@ -455,7 +560,7 @@ export function buildPanelRoutes(client: Client<true>) {
         return [200, { image: `data:image/png;base64,${png.toString('base64')}` }];
       }
       case 'features': {
-        const { features, error } = await saveFeatures(guild, body.data, t(guildLocale(guild.id, guild), 'automod.blocked'));
+        const { features, error } = await saveFeatures(guild, body.data, t(guildLocale(guild.id, guild), 'automod.blocked'), member);
         return [200, { ok: !error, error, features, featureNeeds: featureNeeds(guild) }];
       }
       case 'welcome-test': { // the editor's current (unsaved) message, as if the admin just joined
@@ -477,23 +582,33 @@ export function buildPanelRoutes(client: Client<true>) {
     if (method === 'GET' && path === '/panel/status') {
       return [200, { guilds: client.guilds.cache.size, active: getActiveVoiceCount(), played: totalPlays() }];
     }
+    // The website's public Stats page: no user / server names or IDs in it. 503 until the first build.
+    if (method === 'GET' && path === '/panel/public-stats') {
+      const stats = publicStats(client);
+      return stats ? [200, stats] : [503, { error: 'warming' }];
+    }
     // Which of these guilds the bot is in (a user's manageable servers), plus the other
     // servers of the user where the Panel access list lets them in (login), with their level.
     if (method === 'POST' && path === '/panel/guilds') {
       const list = (v: unknown) => Array.isArray(v) ? v.filter((id): id is string => typeof id === 'string').slice(0, 200) : [];
       const view = (g: Guild, level: PanelLevel) => {
         const state = peekState(g.id);
-        return { id: g.id, name: g.name, icon: g.iconURL({ size: 64 }), playing: !!state?.current, track: state?.current?.info.title ?? null, level };
+        return { id: g.id, name: g.name, icon: g.iconURL({ size: 64 }), playing: !!state?.current, track: state?.current?.info.title ?? null, level,
+          // The bot language badge on the server cards; localeAuto = following the Discord server setting.
+          locale: guildLocale(g.id, g), localeAuto: !isLocale(getGuildMemory(g.id).settings.locale) };
       };
       const guilds = list(body.ids).map(id => client.guilds.cache.get(id)).filter((g): g is Guild => !!g).map(g => view(g, 'admin'));
       const userId = str(body.userId, 20);
       if (/^\d{17,20}$/.test(userId)) {
-        for (const g of list(body.granted).map(id => client.guilds.cache.get(id))) {
-          if (!g || !getPermissions(g.id).panel.length) continue;
+        const grantedGuilds = list(body.granted)
+          .map(id => client.guilds.cache.get(id))
+          .filter((g): g is Guild => !!g && getPermissions(g.id).panel.length > 0);
+        const found = await Promise.all(grantedGuilds.map(async g => {
           const member = await g.members.fetch(userId).catch(() => null);
           const level = member ? panelLevel(member) : null;
-          if (level) guilds.push(view(g, level));
-        }
+          return level ? view(g, level) : null;
+        }));
+        for (const item of found) if (item) guilds.push(item);
       }
       return [200, { guilds }];
     }
@@ -608,6 +723,7 @@ export function buildPanelRoutes(client: Client<true>) {
       }
       const viaRoles = perms.panel.filter(g => g.type === 'role' && g.id !== mine?.role && who.member.roles.cache.has(g.id));
       if (viaRoles.length) return [409, { error: 'leave_role', roles: viaRoles.map(g => guild.roles.cache.get(g.id)?.name ?? g.id) }];
+      invalidateActorGuild(guild.id);
       console.log(`[PANEL] guild=${guild.id} user=${who.member.id} left panel access`);
       return [200, { ok: true }];
     }
@@ -619,13 +735,13 @@ export function buildPanelRoutes(client: Client<true>) {
 
     if (method === 'POST' && m[2] === 'action') {
       const who = await actor(guild, body, 'dj');
-      // The server language lives on the Settings tab: level 1 and up.
-      if (!who || (body.action === 'locale' && who.level === 'dj')) return [403, { error: 'forbidden' }];
+      // The server language lives on the Settings tab: level 1 and up. Compared the way act() reads it (trimmed).
+      if (!who || (str(body.action, 20) === 'locale' && who.level === 'dj')) return [403, { error: 'forbidden' }];
       const { member } = who;
       const blocked = maintenanceFor(member.id, guild.id);
       if (blocked) return [423, { error: 'maintenance', ...blocked, state: stateView(guild, member.id) }];
       try {
-        return await act(guild, member, body);
+        return await act(guild, member, who.level, body);
       } catch (err) {
         if (err instanceof UserError) return [409, { error: ERROR_CODES[err.key] ?? 'no_results' }];
         const appErr = logError(err, { guildId: guild.id, during: `panel ${str(body.action, 20)}` });

@@ -8,7 +8,7 @@
 import { ActionRowBuilder, ButtonBuilder, ButtonStyle, EmbedBuilder } from 'discord.js';
 import type { GuildState } from '../music/state.ts';
 import { cardIcon, panelButton, truncateQueueTitle } from './player-card.ts';
-import { pagerRow, mention } from './pager.ts';
+import { pagerRow, mention, mdLink } from './pager.ts';
 import { t } from '../i18n/index.ts';
 import type { Locale } from '../i18n/index.ts';
 
@@ -21,7 +21,7 @@ export function buildQueueMessage(guildId: string, state: GuildState, page: numb
   const start = (safePage - 1) * PAGE_SIZE;
   const list = state.queue.slice(start, start + PAGE_SIZE).map((track, i) => {
     const title = truncateQueueTitle(track.info.title);
-    return `${start + i + 1}. ${track.info.uri ? `[${title}](${track.info.uri})` : title} || ${mention(track.requesterId, track.requesterTag, locale)}`;
+    return `${start + i + 1}. ${mdLink(title, track.info.uri)} · ${mention(track.requesterId, track.requesterTag, locale)}`;
   }).join('\n') || '-';
 
   const nowPlaying = truncateQueueTitle(state.current?.info.title ?? t(locale, 'queue.nothing'));

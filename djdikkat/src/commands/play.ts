@@ -6,7 +6,7 @@
  ************************************************************/
 import { MessageFlags } from 'discord.js';
 import type { AutocompleteInteraction } from 'discord.js';
-import { getState, enqueueRequested } from '../music/state.ts';
+import { getState, peekState, enqueueRequested } from '../music/state.ts';
 import { pickNode, ensurePlayer, playNext } from '../music/player.ts';
 import { search, suggest, fold, normalizeLink } from '../music/search.ts';
 import { upsertController, formatMs } from '../ui/player-card.ts';
@@ -62,7 +62,8 @@ export const play: Command = {
     const { tracks, liveWarning } = await search(id => node.rest.resolve(id), query, MAX_QUEUE - state.queue.length, guildId);
     if (!tracks.length) return edit(interaction, 'play.no_results');
 
-    // Re-check: the queue may have filled up while we were searching.
+    // Re-check: the bot may be leaving, or the queue filled up, while we were searching.
+    if (peekState(guildId) !== state || state.disconnecting) return edit(interaction, 'voice.leaving');
     const available = MAX_QUEUE - state.queue.length;
     if (available <= 0) return edit(interaction, 'common.queue_full', { max: MAX_QUEUE });
     const added = tracks.slice(0, available);
@@ -78,7 +79,8 @@ export const play: Command = {
     let reply = t(locale, 'play.added', { count: added.length });
     if (skipped > 0) reply += t(locale, 'play.skipped_full', { skipped, max: MAX_QUEUE });
     if (liveWarning) reply += `\n${t(locale, 'play.live_warning')}`;
-    await interaction.editReply(reply);
+    // The song starts even when Discord doesn't take the answer.
+    await interaction.editReply(reply).catch(() => {});
 
     if (!state.current) await playNext(guildId);
   }

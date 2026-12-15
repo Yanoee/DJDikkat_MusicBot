@@ -42,8 +42,10 @@ export interface WelcomeConfig {
 }
 
 const LIMITS = { text: 2000, title: 256, description: 4096, footer: 2048, image: 500 };
+const EMBED_TOTAL = 6000; // Discord's limit for all of an embed's text together
 const GAP_MS = 2000; // a join raid gets one greeting every 2s per server, the rest are skipped
 const lastSent = new Map<string, number>();
+const LAST_SENT_SWEEP = 500; // entries before the old ones are dropped
 const COLOR = /^#[0-9a-f]{6}$/i;
 
 export const defaultWelcome = (): WelcomeConfig => ({
@@ -142,6 +144,17 @@ function fill(text: string, member: GuildMember): string {
   return text.replace(/\{(user\.name|user\.tag|user|server|memberCount|date)\}/g, (_m, name: string) => vars[name]!);
 }
 
+/**
+ * The embed's text after {placeholders} are filled: each part within its own limit and all of it
+ * within Discord's 6000. The description gives way first (it's the longest), then the footer.
+ */
+export function fitEmbedText(title: string, description: string, footer: string): { title: string; description: string; footer: string } {
+  const head = title.slice(0, LIMITS.title);
+  const foot = footer.slice(0, Math.min(LIMITS.footer, EMBED_TOTAL - head.length));
+  const body = description.slice(0, Math.max(0, Math.min(LIMITS.description, EMBED_TOTAL - head.length - foot.length)));
+  return { title: head, description: body, footer: foot };
+}
+
 /** The image card for this member, in the server's language. */
 export function renderCard(w: WelcomeConfig, member: GuildMember): Promise<Buffer> {
   const locale = guildLocale(member.guild.id, member.guild);
@@ -159,17 +172,22 @@ export function renderCard(w: WelcomeConfig, member: GuildMember): Promise<Buffe
 /** The greeting for this member. Only the member may be pinged: never @everyone, @here or roles. */
 export async function buildGreeting(w: WelcomeConfig, member: GuildMember): Promise<MessageCreateOptions> {
   const out: MessageCreateOptions = { allowedMentions: { parse: [], users: [member.id] } };
-  if (w.text.trim()) out.content = fill(w.text, member);
+  // Filled names can make the text longer than Discord's 2000 characters.
+  if (w.text.trim()) out.content = fill(w.text, member).slice(0, LIMITS.text);
   const withImage = w.style !== 'text';
   if (withImage) out.files = [new AttachmentBuilder(await renderCard(w, member), { name: 'welcome.png' })];
   if (w.style !== 'image' && w.embed.enabled) {
     const embed = new EmbedBuilder().setColor(parseInt(w.embed.color.slice(1), 16));
-    if (w.embed.title.trim()) embed.setTitle(fill(w.embed.title, member).slice(0, LIMITS.title));
-    if (w.embed.description.trim()) embed.setDescription(fill(w.embed.description, member).slice(0, LIMITS.description));
+    const text = fitEmbedText(
+      w.embed.title.trim() ? fill(w.embed.title, member) : '',
+      w.embed.description.trim() ? fill(w.embed.description, member) : '',
+      w.embed.footer.trim() ? fill(w.embed.footer, member) : '');
+    if (text.title) embed.setTitle(text.title);
+    if (text.description) embed.setDescription(text.description);
     // With the picture card the embed stays plain: no avatar thumbnail (the card has it), no image inside.
     if (w.embed.thumbnail && !withImage) embed.setThumbnail(member.displayAvatarURL({ size: 256 }));
     if (w.embed.image && !withImage) embed.setImage(w.embed.image);
-    if (w.embed.footer.trim()) embed.setFooter({ text: fill(w.embed.footer, member).slice(0, LIMITS.footer) });
+    if (text.footer) embed.setFooter({ text: text.footer });
     // Discord refuses an embed with nothing to show (e.g. only an image, dropped beside the card).
     if (embed.data.title || embed.data.description || embed.data.image) out.embeds = [embed];
   }
@@ -211,6 +229,9 @@ export async function onMemberJoin(member: GuildMember): Promise<void> {
   if (!w.enabled) return;
   const now = Date.now();
   if (now - (lastSent.get(member.guild.id) ?? 0) < GAP_MS) return;
+  if (lastSent.size >= LAST_SENT_SWEEP) {
+    for (const [id, at] of lastSent) if (now - at >= GAP_MS) lastSent.delete(id);
+  }
   lastSent.set(member.guild.id, now);
   const failed = await sendGreeting(w, member);
   console.debug(`[WELCOME] guild=${member.guild.id} member=${member.id} ${failed ?? 'sent'}`);

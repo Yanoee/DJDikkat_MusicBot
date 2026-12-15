@@ -9,21 +9,44 @@
  * Author: Yanoee
  ************************************************************/
 import { AutoModerationActionType, AutoModerationRuleEventType, AutoModerationRuleTriggerType, PermissionFlagsBits } from 'discord.js';
-import type { Guild, GuildMember, PartialGuildMember } from 'discord.js';
+import type { Guild, GuildMember, PartialGuildMember, Role } from 'discord.js';
 import { getGuildMemory, setGuildSettings } from './memory.ts';
 import { TEXT_TYPES } from './access.ts';
 import { errMsg } from '../lib/errors.ts';
+import { config } from '../config.ts';
 
 export interface GuildFeatures {
   leave: { enabled: boolean; channelId: string | null; text: string };
   autorole: { enabled: boolean; roles: string[] };
   links: { enabled: boolean; mode: 'invites' | 'all'; allow: string[]; ruleId: string | null };
   words: { enabled: boolean; words: string[]; presets: number[]; ruleId: string | null; presetRuleId: string | null };
-  reminder: { enabled: boolean };   // the weekly "free, Patreon if you like" post
-  autoplay: { enabled: boolean };   // similar songs when the queue runs out (player, /autoplay)
+  reminder: { enabled: boolean };   // the weekly "free, donate if you like" post
+  autoplay: Autoplay;               // similar songs when the queue runs out (player, /autoplay)
   transitions: Transitions;         // crossfade, soft fades and leveling (player, /transitions)
   radio: Radio;                     // the radio host voice between songs (music/radio.ts, /radio)
 }
+
+/** Autoplay: similar songs when the queue runs out, and how. */
+export interface Autoplay {
+  enabled: boolean;
+  stopAfter: AutoplayStopAfter;     // A: stop after this many autoplay songs in a row (a person's song resets it); 0 = never
+  batch: AutoplayBatch;             // B: songs added at a time
+  style: AutoplayStyle;             // C: familiar = same artists, mix = today's picker, discover = new artists
+  maxLengthMin: AutoplayMaxLength;  // D: skip picks longer than this many minutes (long mixes, compilations); 0 = any length
+  noRepeatH: AutoplayNoRepeat;      // E: don't pick a song played in this server in the last N hours
+  sameLanguage: boolean;            // F: picks in the language of the requested songs (Turkish requests → Turkish picks)
+}
+export type AutoplayStopAfter = 0 | 5 | 10 | 20;
+export type AutoplayBatch = 1 | 3 | 5;
+export type AutoplayStyle = 'familiar' | 'mix' | 'discover';
+export type AutoplayMaxLength = 0 | 10 | 20;
+export type AutoplayNoRepeat = 1 | 6 | 24;
+
+export const AUTOPLAY_STOP_AFTER: readonly AutoplayStopAfter[] = [5, 10, 20, 0];
+export const AUTOPLAY_BATCHES: readonly AutoplayBatch[] = [1, 3, 5];
+export const AUTOPLAY_STYLES: readonly AutoplayStyle[] = ['familiar', 'mix', 'discover'];
+export const AUTOPLAY_MAX_LENGTHS: readonly AutoplayMaxLength[] = [10, 20, 0];
+export const AUTOPLAY_NO_REPEAT: readonly AutoplayNoRepeat[] = [1, 6, 24];
 
 /** DJ transitions: crossfade between songs, short fades on pause/skip/stop/seek, loudness leveling. */
 export interface Transitions { enabled: boolean; crossfadeS: number; leveling: boolean }
@@ -66,8 +89,8 @@ export const defaultFeatures = (): GuildFeatures => ({
   links: { enabled: false, mode: 'invites', allow: [], ruleId: null },
   words: { enabled: false, words: [], presets: [], ruleId: null, presetRuleId: null },
   reminder: { enabled: true },
-  autoplay: { enabled: false },
-  transitions: { enabled: true, crossfadeS: 4, leveling: true },
+  autoplay: { enabled: false, stopAfter: 10, batch: 3, style: 'mix', maxLengthMin: 10, noRepeatH: 6, sameLanguage: false },
+  transitions: { enabled: false, crossfadeS: 4, leveling: true },
   radio: { enabled: false, every: 3, trivia: true, names: true, volume: 'normal', jingles: true, jingleUrl: null }
 });
 
@@ -81,17 +104,56 @@ export function getFeatures(guildId: string): GuildFeatures {
     links: { ...base.links, ...saved.links },
     words: { ...base.words, ...saved.words },
     reminder: { ...base.reminder, ...saved.reminder },
-    autoplay: { ...base.autoplay, ...saved.autoplay },
-    // Servers that saved features before transitions existed get the default (on).
+    // Saves from before the autoplay settings get the defaults; cleaned so a bad save can't reach the picker.
+    autoplay: cleanAutoplay(saved.autoplay, base.autoplay),
+    // Servers that saved features before transitions existed get the default (off).
     transitions: cleanTransitions(saved.transitions, base.transitions),
     // Saves from before the radio host get the default (off); cleaned so a bad save can't reach the engine.
     radio: cleanRadio(saved.radio, base.radio)
   };
 }
 
-/** Autoplay on / off for a server (kept like the other features). */
-export function setAutoplayFeature(guildId: string, enabled: boolean): void {
-  setGuildSettings(guildId, { features: { ...getFeatures(guildId), autoplay: { enabled } } });
+// The home server's listening room (music/home.ts) forces autoplay and the radio
+// host on or off (today: both off, it plays only what members request). Only these
+// two getters see it, in memory: the saved settings, the set*Feature functions and
+// every other server (override null) are untouched.
+type LiveOverride = (guildId: string) => { autoplay: boolean; radio: boolean } | null;
+let liveOverride: LiveOverride = () => null;
+
+/** music/home.ts sets this once at startup when a home server is configured. */
+export function setLiveOverride(fn: LiveOverride): void {
+  liveOverride = fn;
+}
+
+export function getAutoplay(guildId: string): Autoplay {
+  const autoplay = getFeatures(guildId).autoplay;
+  const override = liveOverride(guildId);
+  if (!override) return autoplay;
+  return override.autoplay ? { ...autoplay, enabled: true, stopAfter: 0 } : { ...autoplay, enabled: false };
+}
+
+/** Pure: known fields only, each checked against its list; anything wrong keeps `current`. */
+export function cleanAutoplay(input: unknown, current: Autoplay): Autoplay {
+  const raw = (input && typeof input === 'object' && !Array.isArray(input) ? input : {}) as Record<string, unknown>;
+  const bool = (v: unknown, keep: boolean) => typeof v === 'boolean' ? v : keep;
+  const pick = <T>(list: readonly T[], v: unknown, keep: T): T => list.includes(v as T) ? v as T : keep;
+  return {
+    enabled: bool(raw.enabled, current.enabled),
+    stopAfter: pick(AUTOPLAY_STOP_AFTER, raw.stopAfter, current.stopAfter),
+    batch: pick(AUTOPLAY_BATCHES, raw.batch, current.batch),
+    style: pick(AUTOPLAY_STYLES, raw.style, current.style),
+    maxLengthMin: pick(AUTOPLAY_MAX_LENGTHS, raw.maxLengthMin, current.maxLengthMin),
+    noRepeatH: pick(AUTOPLAY_NO_REPEAT, raw.noRepeatH, current.noRepeatH),
+    sameLanguage: bool(raw.sameLanguage, current.sameLanguage)
+  };
+}
+
+/** Saves a server's autoplay settings (kept like the other features) and returns what was saved. */
+export function setAutoplayFeature(guildId: string, next: Partial<Autoplay>): Autoplay {
+  const features = getFeatures(guildId);
+  const autoplay = cleanAutoplay(next, features.autoplay);
+  setGuildSettings(guildId, { features: { ...features, autoplay } });
+  return autoplay;
 }
 
 export function getTransitions(guildId: string): Transitions {
@@ -117,7 +179,10 @@ export function setTransitionsFeature(guildId: string, next: Partial<Transitions
 }
 
 export function getRadio(guildId: string): Radio {
-  return getFeatures(guildId).radio;
+  const radio = getFeatures(guildId).radio;
+  const override = liveOverride(guildId);
+  if (!override) return radio;
+  return { ...radio, enabled: override.radio };
 }
 
 /** An https YouTube / SoundCloud link (with a path) of at most JINGLE_URL_MAX characters; same check as jingles.ts isJingleLink. */
@@ -174,19 +239,48 @@ export function featureNeeds(guild: Guild): Record<keyof GuildFeatures, string[]
   };
 }
 
+// A role with any of these would hand every new member moderator powers: never given automatically.
+const DANGEROUS_ROLE_PERMS = [
+  PermissionFlagsBits.Administrator, PermissionFlagsBits.ManageGuild, PermissionFlagsBits.ManageRoles,
+  PermissionFlagsBits.BanMembers, PermissionFlagsBits.KickMembers
+];
+
+export function isDangerousRole(role: Pick<Role, 'permissions'>): boolean {
+  return role.permissions.any(DANGEROUS_ROLE_PERMS);
+}
+
+/** Could this person give the role in Discord themselves? The server owner, or Manage Roles and the role below their highest. */
+export function mayGiveRole(actor: GuildMember, role: Role): boolean {
+  return actor.id === actor.guild.ownerId
+    || (actor.permissions.has(PermissionFlagsBits.ManageRoles) && actor.roles.highest.comparePositionTo(role) > 0);
+}
+
+/**
+ * Auto-roles from the panel: roles the bot can hand out, never a dangerous one. A role that wasn't
+ * saved before is only taken when the person saving could give it themselves (a level 1 panel user
+ * without Manage Roles can't use auto-role to hand out roles above them); saved ones stay.
+ */
+export function cleanAutoroles(guild: Guild, input: unknown, saved: readonly string[], actor: GuildMember | null): string[] {
+  if (!Array.isArray(input)) return [];
+  const before = new Set(saved);
+  return [...new Set(input.filter((id): id is string => typeof id === 'string'))].filter(id => {
+    const role = guild.roles.cache.get(id);
+    if (!role || id === guild.id || !role.editable || isDangerousRole(role)) return false;
+    return before.has(id) || (!!actor && mayGiveRole(actor, role));
+  }).slice(0, MAX_AUTOROLES);
+}
+
 const list = (v: unknown, max: number, len: number) => Array.isArray(v)
   ? [...new Set(v.filter((s): s is string => typeof s === 'string').map(s => s.trim().toLowerCase().slice(0, len)).filter(Boolean))].slice(0, max)
   : [];
 
-/** Keeps known fields; roles the bot can't hand out and channels that aren't text channels are dropped. */
-export function sanitizeFeatures(guild: Guild, input: unknown, current: GuildFeatures): GuildFeatures {
+/** Keeps known fields; roles the bot (or `actor`, for new ones) can't hand out and channels that aren't text channels are dropped. */
+export function sanitizeFeatures(guild: Guild, input: unknown, current: GuildFeatures, actor: GuildMember | null = null): GuildFeatures {
   const raw = (input && typeof input === 'object' ? input : {}) as Record<string, Record<string, unknown> | undefined>;
   const on = (k: keyof GuildFeatures) => raw[k]?.enabled === true;
   const leaveChannel = typeof raw.leave?.channelId === 'string' && TEXT_TYPES.includes(guild.channels.cache.get(raw.leave.channelId)?.type as never)
     ? raw.leave.channelId : null;
-  const roles = Array.isArray(raw.autorole?.roles)
-    ? raw.autorole.roles.filter((id): id is string => typeof id === 'string' && !!guild.roles.cache.get(id)?.editable && id !== guild.id).slice(0, MAX_AUTOROLES)
-    : [];
+  const roles = cleanAutoroles(guild, raw.autorole?.roles, current.autorole.roles, actor);
   return {
     leave: { enabled: on('leave'), channelId: leaveChannel, text: typeof raw.leave?.text === 'string' ? raw.leave.text.slice(0, 1000) : '' },
     autorole: { enabled: on('autorole'), roles },
@@ -200,7 +294,7 @@ export function sanitizeFeatures(guild: Guild, input: unknown, current: GuildFea
       ruleId: current.words.ruleId, presetRuleId: current.words.presetRuleId
     },
     reminder: { enabled: raw.reminder ? on('reminder') : current.reminder.enabled },
-    autoplay: { enabled: raw.autoplay ? on('autoplay') : current.autoplay.enabled },
+    autoplay: raw.autoplay ? cleanAutoplay(raw.autoplay, current.autoplay) : current.autoplay,
     transitions: raw.transitions ? cleanTransitions(raw.transitions, current.transitions) : current.transitions,
     radio: raw.radio ? cleanRadio(raw.radio, current.radio) : current.radio
   };
@@ -255,8 +349,8 @@ async function syncAutomod(guild: Guild, f: GuildFeatures, blockedText: string):
 }
 
 /** Saves the panel's settings and syncs AutoMod. The error code (if any) is for the panel; what worked is kept. */
-export async function saveFeatures(guild: Guild, input: unknown, blockedText: string): Promise<{ features: GuildFeatures; error: string | null }> {
-  const next = sanitizeFeatures(guild, input, getFeatures(guild.id));
+export async function saveFeatures(guild: Guild, input: unknown, blockedText: string, actor: GuildMember | null): Promise<{ features: GuildFeatures; error: string | null }> {
+  const next = sanitizeFeatures(guild, input, getFeatures(guild.id), actor);
   const error = await syncAutomod(guild, next, blockedText);
   setGuildSettings(guild.id, { features: next });
   return { features: next, error };
@@ -264,12 +358,42 @@ export async function saveFeatures(guild: Guild, input: unknown, blockedText: st
 
 // ── Member events ─────────────────────────────────────────
 
-/** Auto-role for a member who has passed Discord's membership screening. */
+const UNKNOWN_MEMBER = 10007;
+
+/**
+ * Adds roles one id per call. Never pass an array to roles.add: discord.js then
+ * rewrites the whole list from its cache and erases a role another bot or an
+ * admin gave a moment ago. One failed role doesn't stop the others.
+ */
+export async function addRolesSingly(member: Pick<GuildMember, 'guild' | 'roles'>, roles: readonly string[], reason: string): Promise<void> {
+  for (const id of roles) {
+    try {
+      await member.roles.add(id, reason);
+    } catch (err) {
+      console.warn(`[AUTOROLE] guild=${member.guild.id} role=${id} ${errMsg(err)}`);
+      if ((err as { code?: unknown }).code === UNKNOWN_MEMBER) return; // they left: the rest would fail too
+    }
+  }
+}
+
+/**
+ * Auto-role for a member who has passed Discord's membership screening. Never in the bot's own
+ * community server (the Support bot gives its roles there), never a role that became dangerous since.
+ */
 export async function giveAutoroles(member: GuildMember): Promise<void> {
+  if (config.homeGuildId && member.guild.id === config.homeGuildId) return;
   const { autorole } = getFeatures(member.guild.id);
   if (!autorole.enabled || member.pending || member.user.bot) return;
-  const roles = autorole.roles.filter(id => member.guild.roles.cache.get(id)?.editable && !member.roles.cache.has(id));
-  if (roles.length) await member.roles.add(roles, 'DJ DIKKAT auto-role').catch(err => console.warn(`[AUTOROLE] guild=${member.guild.id} ${errMsg(err)}`));
+  const roles = autorole.roles.filter(id => {
+    const role = member.guild.roles.cache.get(id);
+    return !!role?.editable && !isDangerousRole(role) && !member.roles.cache.has(id);
+  });
+  await addRolesSingly(member, roles, 'DJ DIKKAT auto-role');
+}
+
+/** {user} {user.name} {user.tag} {server} {memberCount} {date} in a leave message, values inserted literally; at most 2000 characters. */
+export function fillLeave(text: string, vars: Record<string, string>): string {
+  return text.replace(/\{(user\.name|user\.tag|user|server|memberCount|date)\}/g, (_m, key: string) => vars[key] ?? '').slice(0, 2000);
 }
 
 /** "X left the server". Names only, never pings. */
@@ -279,9 +403,12 @@ export async function onMemberLeave(member: GuildMember | PartialGuildMember): P
   const channel = member.guild.channels.cache.get(leave.channelId);
   if (!channel?.isSendable()) return;
   const name = member.displayName ?? member.user?.username ?? 'Someone';
-  const text = leave.text
-    .replace(/\{user(\.name)?\}/g, name).replace(/\{user\.tag\}/g, member.user?.username ?? name)
-    .replace(/\{server\}/g, member.guild.name).replace(/\{memberCount\}/g, String(member.guild.memberCount))
-    .replace(/\{date\}/g, `<t:${Math.floor(Date.now() / 1000)}:D>`);
+  // Function replacements: a name like "$&" or "$'" must come out as typed, not as a replace pattern.
+  const vars: Record<string, string> = {
+    'user': name, 'user.name': name, 'user.tag': member.user?.username ?? name,
+    'server': member.guild.name, 'memberCount': String(member.guild.memberCount),
+    'date': `<t:${Math.floor(Date.now() / 1000)}:D>`
+  };
+  const text = fillLeave(leave.text, vars);
   await channel.send({ content: text, allowedMentions: { parse: [] } }).catch(err => console.warn(`[LEAVE] guild=${member.guild.id} ${errMsg(err)}`));
 }

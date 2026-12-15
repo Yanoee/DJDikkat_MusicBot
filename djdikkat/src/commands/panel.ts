@@ -10,7 +10,7 @@ import { ActionRowBuilder, ButtonBuilder, ButtonStyle, EmbedBuilder, MessageFlag
 import { createClaim } from '../services/claims.ts';
 import { trackDm } from '../services/dm-store.ts';
 import { panelLevel } from '../services/access.ts';
-import { config } from '../config.ts';
+import { config, serverUrl } from '../config.ts';
 import { t } from '../i18n/index.ts';
 import { slash, say, edit, userLocale } from './shared.ts';
 import type { Command } from './shared.ts';
@@ -36,6 +36,7 @@ export const panel: Command = {
       .setDescription(t(locale, 'panel.dm.body', { expires: Math.floor(expires.getTime() / 1000) }));
     const row = new ActionRowBuilder<ButtonBuilder>().addComponents(
       new ButtonBuilder().setStyle(ButtonStyle.Link).setLabel(t(locale, 'panel.dm.open')).setURL(`${config.publicUrl}/auth/claim#${token}`),
+      new ButtonBuilder().setStyle(ButtonStyle.Link).setLabel(t(locale, 'setup.btn.server')).setEmoji('💬').setURL(serverUrl()),
       new ButtonBuilder().setCustomId(`dmremove:panel:${user.id}`).setLabel(t(locale, 'common.remove')).setEmoji('🗑️').setStyle(ButtonStyle.Secondary)
     );
     try {

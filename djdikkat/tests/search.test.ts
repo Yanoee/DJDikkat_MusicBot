@@ -1,10 +1,11 @@
 // Search engine checks — `npm test`. Candidate lists are real YouTube Music
 // results (2026-10-01) for queries the old scorer got wrong.
-import { test } from 'node:test';
+import { mock, test } from 'node:test';
 import assert from 'node:assert/strict';
 import type { Track } from 'shoukaku';
 import type { LavalinkResponse } from 'shoukaku';
-import { cleanQuery, fold, matchScore, normalizeLink, playlistLink, rankCandidates, search, suggest } from '../src/music/search.ts';
+import { cleanQuery, fold, matchScore, normalizeLink, playlistLink, rankCandidates, search, suggest, tracksOf } from '../src/music/search.ts';
+import { UserError } from '../src/lib/errors.ts';
 
 const track = (title: string, author: string, seconds: number, isStream = false): Track => ({
   encoded: '',
@@ -324,4 +325,65 @@ test('songs named with "speed" or "hour" are not treated as versions', () => {
   assert.ok(matchScore(spec, track('JVKE - golden hour (Official Video)', 'JVKE', 210)) >= 0.9);
   assert.ok(matchScore(spec, track('golden hour 10 hours', 'JVKE', 209)) < 0.8);
   assert.ok(matchScore({ title: 'Speed of Sound', artist: 'Coldplay' }, track('Coldplay - Speed Of Sound (Official Video)', 'Coldplay', 290)) >= 0.9);
+});
+
+test('normalizeLink: no logins, odd ports, IP addresses or local names', () => {
+  for (const input of [
+    'https://user:pw@www.youtube.com/watch?v=NAHRpEqgcL4', 'https://user@soundcloud.com/a/b',
+    'http://127.0.0.1:2333/v4/info', 'http://127.0.0.1/v4/info', 'https://0x7f.1/a', 'http://2130706433/a', 'http://[::1]/a',
+    'https://localhost/a', 'http://nodelink.localhost/a', 'https://example.com:8443/a', 'http://example.com:443/a'
+  ]) assert.equal(normalizeLink(input), null, input);
+  // A default port is no port.
+  assert.equal(normalizeLink('https://soundcloud.com:443/duman/bu-aksam'), 'https://soundcloud.com/duman/bu-aksam');
+});
+
+test('normalizeLink: a query with nothing to drop is left exactly as typed', () => {
+  assert.equal(normalizeLink('https://example.com/a?q=a%20b&x'), 'https://example.com/a?q=a%20b&x');
+  assert.equal(normalizeLink('https://example.com/a?q=a%20b&si=1'), 'https://example.com/a?q=a+b');
+});
+
+test('playlistLink: an http short link is followed over https', async () => {
+  const asked: string[] = [];
+  const real = globalThis.fetch;
+  globalThis.fetch = (async (input: string | URL | Request) => {
+    asked.push(String(input));
+    return new Response(null, { status: 302, headers: { location: 'https://soundcloud.com/user/sets/name' } });
+  }) as typeof fetch;
+  try {
+    assert.deepEqual(await playlistLink('http://on.soundcloud.com/abc'), { url: 'https://soundcloud.com/user/sets/name', mix: false });
+  } finally {
+    globalThis.fetch = real;
+  }
+  assert.deepEqual(asked, ['https://on.soundcloud.com/abc']);
+});
+
+test('tracksOf: odd NodeLink answers give no tracks instead of throwing', () => {
+  const a = track('A', 'X', 100);
+  const b = track('B', 'X', 100);
+  const c = track('C', 'X', 100);
+  const res = (r: unknown) => tracksOf(r as LavalinkResponse);
+  assert.deepEqual(res(undefined), []);
+  assert.deepEqual(res(null), []);
+  assert.deepEqual(res({ loadType: 'search', data: null }), []);
+  assert.deepEqual(res({ loadType: 'search', data: [a, null, { encoded: 'x' }, b] }), [a, b]);
+  assert.deepEqual(res({ loadType: 'track' }), []);
+  assert.deepEqual(res({ loadType: 'track', data: a }), [a]);
+  assert.deepEqual(res({ loadType: 'playlist', data: { info: {} } }), []);
+  const playlist = (selectedTrack: unknown) => res({ loadType: 'playlist', data: { info: { selectedTrack }, tracks: [a, b, c] } });
+  assert.deepEqual(playlist(1), [b, c]);
+  assert.deepEqual(playlist(-1), [a, b, c]);
+  assert.deepEqual(playlist(3), [a, b, c]);  // out of range: from the start, not nothing
+  assert.deepEqual(playlist(undefined), [a, b, c]);
+  assert.deepEqual(res({ loadType: 'error', data: { message: 'x' } }), []);
+});
+
+test('a link NodeLink never answers fails after 12 s instead of hanging /play', async () => {
+  mock.timers.enable({ apis: ['setTimeout'] });
+  try {
+    const pending = search(() => new Promise(() => {}), 'https://soundcloud.com/duman/bu-aksam', 10, 'test');
+    mock.timers.tick(12_000);
+    await assert.rejects(pending, (err: unknown) => err instanceof UserError && err.key === 'search.link_slow');
+  } finally {
+    mock.timers.reset();
+  }
 });

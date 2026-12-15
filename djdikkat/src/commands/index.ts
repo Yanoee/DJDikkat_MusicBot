@@ -14,9 +14,10 @@ import { playlist } from './playlist.ts';
 import { autoplay, filter } from './effects.ts';
 import { transitions } from './transitions.ts';
 import { radio } from './radio.ts';
+import { donate } from './donate.ts';
 import type { Command } from './shared.ts';
 
-const commands: Command[] = [play, playlist, pause, skip, queue, filter, autoplay, transitions, radio, health, stats, history, disconnect, stop, language, panel];
+const commands: Command[] = [play, playlist, pause, skip, queue, filter, autoplay, transitions, radio, health, stats, history, disconnect, stop, language, panel, donate];
 
 export const commandsByName = new Map(commands.map(c => [c.data.name, c]));
 

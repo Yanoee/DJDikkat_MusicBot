@@ -9,7 +9,15 @@ import type { Player } from 'shoukaku';
 import type { FilterName } from './filters.ts';
 import type { LastPlayed, QueueTrack } from '../lib/types.ts';
 
+/** What a NodeLink drop left behind: where the song was, so it can go on from there once NodeLink is back. */
+export interface Parked {
+  track: QueueTrack | null;  // the song playing when the node dropped
+  position: number;          // ms into it (Shoukaku's last update)
+  at: number;                // when the node dropped
+}
+
 export interface GuildState {
+  guildId: string;
   player: Player | null;
   queue: QueueTrack[];
   current: QueueTrack | null;
@@ -45,10 +53,24 @@ export interface GuildState {
   // Autoplay: the songs started this session (never picked again), and Stop pausing it until something is queued again
   played: QueueTrack[];
   autoplayHalted: boolean;
+  // Stop after (autoplay setting): autoplay songs started in a row since a person's song, and
+  // whether that limit ended the music (the idle card says so until a song is added or the settings change)
+  autoplayRun: number;
+  autoplayStopped: boolean;
   // Autoplay seeds: songs a person queued, when they started (newest first, max 10).
   // Autoplay's own picks never go here, so a session can't drift away from what people asked for.
   requested: { track: QueueTrack; at: number }[];
   startedAt: number; // when the current song started (ms epoch); a quick skip of an autoplay song = "not like this"
+
+  // Failed songs: how many in a row (a song whose audio starts resets it), the trackSeq last
+  // counted (one count per song), and the breaker that stops advancing after too many.
+  failStreak: number;
+  failedSeq: number;
+  breaker: boolean;
+  breakerNoticeAt: number;   // the "can't play right now" message, at most once in a while
+  quickLoops: number;        // loop-one-song replays in a row that ended within 2 s
+  joinedAt: number;          // our own join / rejoin: a voice close 4014 right after it is part of the move
+  parked: Parked | null;     // NodeLink dropped: waiting for it to come back (music/player.ts)
 }
 
 const guildState = new Map<string, GuildState>();
@@ -70,9 +92,11 @@ export function setCommandCooldownMs(ms: unknown): number {
 /**
  * Adds songs a person chose to the queue, ahead of any autoplay songs waiting
  * there: autoplay only fills the gap, it never makes someone wait behind it.
+ * The home server's seed songs (music/home.ts) count as filler here too.
  */
 export function enqueueRequested(state: GuildState, tracks: QueueTrack[]): void {
-  const firstAuto = state.queue.findIndex(q => q.autoplay);
+  if (state.disconnecting) return; // the teardown empties the queue anyway; callers refuse before this
+  const firstAuto = state.queue.findIndex(q => q.autoplay || q.seed);
   if (firstAuto < 0) state.queue.push(...tracks);
   else state.queue.splice(firstAuto, 0, ...tracks);
 }
@@ -82,6 +106,7 @@ export function getState(guildId: string): GuildState {
   let state = guildState.get(guildId);
   if (!state) {
     state = {
+      guildId,
       player: null,
       queue: [],
       current: null,
@@ -107,8 +132,17 @@ export function getState(guildId: string): GuildState {
       filterAt: 0,
       played: [],
       autoplayHalted: false,
+      autoplayRun: 0,
+      autoplayStopped: false,
       requested: [],
-      startedAt: 0
+      startedAt: 0,
+      failStreak: 0,
+      failedSeq: -1,
+      breaker: false,
+      breakerNoticeAt: 0,
+      quickLoops: 0,
+      joinedAt: 0,
+      parked: null
     };
     guildState.set(guildId, state);
   }
@@ -138,14 +172,20 @@ export function clearInactivity(state: GuildState): void {
   state.inactivityUntil = null;
 }
 
-/** Arm the idle auto-disconnect. */
+/** False once the guild's state was dropped or replaced, or while it is being torn down. */
+export function isLive(state: GuildState): boolean {
+  return !state.disconnecting && guildState.get(state.guildId) === state;
+}
+
+/** Arm the idle auto-disconnect. A state that is gone or going never gets one (it would fire on a later session). */
 export function armInactivity(state: GuildState, onTimeout: () => void): void {
   clearInactivity(state);
+  if (!isLive(state)) return;
   state.inactivityUntil = Date.now() + INACTIVITY_MS;
   state.inactivityTimer = setTimeout(() => {
     state.inactivityTimer = null;
     state.inactivityUntil = null;
-    onTimeout();
+    if (guildState.get(state.guildId) === state) onTimeout();
   }, INACTIVITY_MS);
 }
 
@@ -167,6 +207,13 @@ export function getActiveGuildIds(): string[] {
 
 export function getActiveVoiceCount(): number {
   return getActiveGuildIds().length;
+}
+
+/** Servers where a song is playing right now (not paused, not waiting for NodeLink). */
+export function getPlayingCount(): number {
+  let n = 0;
+  for (const state of guildState.values()) if (state.player && state.current && !state.paused && !state.parked) n++;
+  return n;
 }
 
 export function clearIdleUiTimer(state: GuildState): void {

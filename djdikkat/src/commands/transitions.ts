@@ -14,7 +14,8 @@ import { setTransitions } from '../music/transitions.ts';
 import { peekState } from '../music/state.ts';
 import { localizations, t } from '../i18n/index.ts';
 import type { Locale, MessageKey } from '../i18n/index.ts';
-import { canControlPlayback, ephemeral, slash, userLocale } from './shared.ts';
+import { MessageFlags } from 'discord.js';
+import { canControlPlayback, slash, userLocale } from './shared.ts';
 import type { Command } from './shared.ts';
 
 /** The summary placeholders: "on" / "off", "4 s" / "off". */
@@ -57,6 +58,8 @@ export const transitions: Command = {
       .setDescription(t('en', 'cmd.transitions.leveling'))
       .setDescriptionLocalizations(localizations('cmd.transitions.leveling'))),
   async execute(interaction) {
+    // NodeLink and the card redraw can outlast Discord's 3 s answer window.
+    await interaction.deferReply({ flags: MessageFlags.Ephemeral });
     const locale = userLocale(interaction);
     const next: Partial<Transitions> = {};
     const on = interaction.options.getBoolean('on');
@@ -67,12 +70,12 @@ export const transitions: Command = {
     if (leveling !== null) next.leveling = leveling;
 
     if (!Object.keys(next).length) {
-      return interaction.reply(ephemeral(reply(locale, 'transitions.summary', getTransitions(interaction.guildId))));
+      return interaction.editReply(reply(locale, 'transitions.summary', getTransitions(interaction.guildId)));
     }
     // Crossfade and volume leveling are locked while transitions are off (same as the panel),
     // unless this same command turns them on.
     if ((next.crossfadeS !== undefined || next.leveling !== undefined) && !(next.enabled ?? getTransitions(interaction.guildId).enabled)) {
-      return interaction.reply(ephemeral(t(locale, 'transitions.locked')));
+      return interaction.editReply(t(locale, 'transitions.locked'));
     }
     // While the bot is in voice, only listeners in its channel change the sound (like /autoplay).
     const state = peekState(interaction.guildId);
@@ -81,7 +84,6 @@ export const transitions: Command = {
       state.textChannelId = interaction.channelId;
     }
     const saved = await setTransitions(interaction.guildId, next);
-    const content = ephemeral(reply(locale, 'transitions.updated', saved));
-    return interaction.deferred || interaction.replied ? interaction.followUp(content) : interaction.reply(content);
+    return interaction.editReply(reply(locale, 'transitions.updated', saved));
   }
 };

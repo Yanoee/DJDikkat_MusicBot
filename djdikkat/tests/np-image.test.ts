@@ -23,3 +23,13 @@ test('status chips: drawn when on, the image changes, too many still render', as
   assert.deepEqual([...many.subarray(1, 4)], [0x50, 0x4e, 0x47]);
   assert.ok(many.length > plain.length * 0.5 && !many.equals(plain));
 });
+
+test('renders WebP when requested (Discord card path)', async () => {
+  const webp = await renderNowPlaying({
+    title: 'Heal the World', artist: 'Michael Jackson', artworkUrl: null,
+    positionMs: 99000, lengthMs: 385000, paused: false, label: 'Now playing',
+    liveLabel: 'Live', source: 'YouTube', locale: 'en'
+  }, 'webp');
+  assert.equal(webp.subarray(0, 4).toString('ascii'), 'RIFF');
+  assert.equal(webp.subarray(8, 12).toString('ascii'), 'WEBP');
+});

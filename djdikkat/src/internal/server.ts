@@ -1,7 +1,8 @@
 /************************************************************
  * DJ DIKKAT - Internal HTTP server
  * Localhost-only API. X-Internal-Secret decides what a caller reaches:
- * the ops daemon's secret → admin routes, the website's → /panel/* only.
+ * the ops daemon's secret → admin routes, the website's → /panel/* only,
+ * the Support bot's → /home/* only (song requests, music/home.ts).
  * Author: Yanoee
  ************************************************************/
 import http from 'node:http';
@@ -9,26 +10,35 @@ import { createHash, timingSafeEqual } from 'node:crypto';
 import type { IncomingMessage, Server } from 'node:http';
 import { ActivityType, PermissionFlagsBits } from 'discord.js';
 import type { Client, PresenceData, PresenceStatusData } from 'discord.js';
-import { sendCustomToAll, sendAnnouncement, sendSetupCard } from '../services/announcement.ts';
+import {
+  announceProgress, sendAnnouncement, sendSetupCard, startCustomToAll, startWelcomeAll, welcomeAllProgress
+} from '../services/announcement.ts';
 import { launchPlan, launchStatus, sendLaunchPreview, startLaunch, stopLaunch } from '../services/launch.ts';
 import { djModePlan, djModeStatus, sendDjPreview, startDjMode } from '../services/dj-mode.ts';
-import { sendUpdatePreview, startUpdatePost, updatePostPlan, updatePostStatus } from '../services/update-post.ts';
+import { sendUpdatePreview, startUpdatePost, stopUpdatePost, updatePostPlan, updatePostStatus } from '../services/update-post.ts';
 import { cleanDms, scanAndCleanDms } from '../services/dm-store.ts';
 import { getGuildMemory, getGuildMessagesRaw, resetGuildMemory, resetGuildHistory, resetGuildMessages, setGuildSettings } from '../services/memory.ts';
 import { getGuildStatsRaw } from '../services/stats.ts';
-import { peekState, getActiveGuildIds, getActiveVoiceCount, getCommandCooldownMs, setCommandCooldownMs } from '../music/state.ts';
+import { peekState, getActiveGuildIds, getActiveVoiceCount, getCommandCooldownMs, getPlayingCount, setCommandCooldownMs } from '../music/state.ts';
 import { clearLogFile, getLogLevel, setLogLevel } from '../lib/logger.ts';
 import { deployCommands } from '../commands/index.ts';
 import { getButtonCooldownMs, setButtonCooldownMs } from '../components/buttons.ts';
-import { disconnectGuild, getRecoveryStats } from '../music/player.ts';
+import { disconnectGuild, getRecoveryStats, isNodeConnected } from '../music/player.ts';
+import { playbackHealth, playbackSince } from '../music/health.ts';
+import { saveForRestart } from '../music/resume.ts';
+import { notifyOwner } from '../services/owner-notify.ts';
 import { getConfig, setConfig, getMaintenance, setMaintenance, maintenanceMessage } from '../services/config-store.ts';
 import type { PresenceConfig } from '../services/config-store.ts';
 import { errMsg } from '../lib/errors.ts';
 import { config } from '../config.ts';
 import { requestId, withRequestId } from '../lib/trace.ts';
+import { BodyError, readBody } from '../lib/http-body.ts';
 import { buildPanelRoutes } from './panel.ts';
+import { homeRequest, homeRoom } from '../music/home.ts';
 import { buildSetupCard } from '../ui/setup-card.ts';
 import { guildLocale } from '../services/locale.ts';
+import { buildDonationCard } from '../ui/donate-card.ts';
+import { isLocale } from '../i18n/index.ts';
 
 type Body = Record<string, unknown>;
 type Reply = [status: number, data: unknown];
@@ -49,6 +59,12 @@ const MAINTENANCE_PRESENCE: PresenceData = {
 const TWO_WEEKS_MS = 14 * 24 * 60 * 60 * 1000;
 
 const str = (v: unknown) => typeof v === 'string' ? v.trim() : '';
+
+/** The stored switch: the admin's own message, or null when the translated default is used. */
+function maintenanceView(): { enabled: boolean; message: string | null } {
+  const m = getMaintenance();
+  return { enabled: m.enabled, message: m.message || null };
+}
 
 function toPresenceData(p: PresenceConfig): PresenceData {
   const type = p.type ? ACTIVITY_TYPES[p.type] : undefined;
@@ -92,7 +108,8 @@ export const ROTATION_DEFAULT: readonly string[] = [
   '🆓 Every feature free. No premium, no ads',
   '🇹🇷 Türkçe & English 🇬🇧',
   '💿 Dakka Records INC.',
-  '🌐 {site}'
+  '🌐 {site}',
+  '💬 Join us: {site}/discord'
 ];
 export const ROTATION_LIMITS = { minSeconds: 15, maxSeconds: 600, maxLines: 30, maxLength: 128 } as const;
 const ROTATION_SECONDS = 20;
@@ -150,14 +167,10 @@ export function startPresence(client: Client<true>): void {
   scheduleRotation(client);
 }
 
-async function readBody(req: IncomingMessage): Promise<Body> {
-  let raw = '';
-  for await (const chunk of req) raw += chunk;
-  try {
-    const body: unknown = JSON.parse(raw);
-    return body && typeof body === 'object' ? body as Body : {};
-  } catch { return {}; }
-}
+const MB = (bytes: number) => Math.round(bytes / 1024 / 1024);
+const NOTIFY_KEY = /^[\w.:-]{1,64}$/;
+const NOTIFY_TEXT_MAX = 1800;
+const NOTIFY_COOLDOWN_MAX_MIN = 7 * 24 * 60;
 
 /** Deletes the bot's messages among the last 100 of every readable text channel. */
 async function nukeMessages(client: Client<true>, guildId: string) {
@@ -190,26 +203,67 @@ function buildRoutes(client: Client<true>) {
   const cooldowns = () => ({ commandCooldownMs: getCommandCooldownMs(), buttonCooldownMs: getButtonCooldownMs() });
   const cachedGuild = (id: string) => client.guilds.cache.get(id);
 
-  const routes: Record<string, (body: Body) => Promise<Reply> | Reply> = {
+  const routes: Record<string, (body: Body, query: URLSearchParams) => Promise<Reply> | Reply> = {
     'GET /guilds': () => {
       const recovery = getRecoveryStats();
+      // A server in an outage (unavailable) has only its id: every other field may be missing.
       const guilds = [...client.guilds.cache.values()].map(g => {
         const state = peekState(g.id);
         return {
-          id: g.id, name: g.name, memberCount: g.memberCount,
-          icon: g.iconURL({ size: 64 }),
-          joinedAt: g.joinedAt.toISOString(),
+          id: g.id, name: g.name ?? null, available: g.available,
+          memberCount: Number.isFinite(g.memberCount) ? g.memberCount : null,
+          icon: g.available ? g.iconURL({ size: 64 }) : null,
+          joinedAt: Number.isFinite(g.joinedTimestamp) && g.joinedTimestamp > 0 ? new Date(g.joinedTimestamp).toISOString() : null,
           playing: !!state?.current,
           paused: state?.paused ?? false,
           currentTrack: state?.current?.info.title ?? null,
           voiceChannelId: state?.voiceChannelId ?? null,
           recoveryAttempts1h: recovery[g.id] ?? 0
         };
-      }).sort((a, b) => a.name.localeCompare(b.name));
+      }).sort((a, b) => (a.name ?? '').localeCompare(b.name ?? ''));
       return [200, { guilds, total: guilds.length }];
     },
 
     'GET /stats': () => [200, { activeVoice: getActiveVoiceCount(), totalGuilds: client.guilds.cache.size }],
+
+    // ── Updater / monitor (ops daemon) ──────────────────────
+    // Is the bot up, connected to NodeLink and actually playing songs? (music/health.ts counts starts and failures.)
+    'GET /health': () => [200, {
+      ok: true,
+      node: { connected: isNodeConnected() },
+      playing: getPlayingCount(),
+      inVoice: getActiveVoiceCount(),
+      playback: playbackHealth(),
+      memory: Object.fromEntries(Object.entries(process.memoryUsage()).map(([k, v]) => [k, MB(v)])),
+      uptimeS: Math.round(process.uptime()),
+      maintenance: getMaintenance().enabled
+    }],
+    // Starts and failures since a moment (the updater's watch window after a NodeLink switch).
+    'GET /health/playback': (_body, query) => {
+      const since = Number(query.get('since'));
+      if (!query.get('since') || !Number.isFinite(since) || since < 0) return [400, { error: 'since (epoch ms) required' }];
+      return [200, playbackSince(since)];
+    },
+    // Anything running that a restart would cut off. The updater won't switch NodeLink while busy (unless forced).
+    'GET /busy': () => {
+      const jobs = {
+        launch: launchStatus().running, djMode: djModeStatus().running, updatePost: updatePostStatus().running,
+        announce: announceProgress().running, welcomeAll: welcomeAllProgress().running
+      };
+      return [200, { busy: Object.values(jobs).some(Boolean), playing: getPlayingCount(), jobs }];
+    },
+    // A DM to the owner ids only (updater results, memory alarms). Same key within the cooldown → sent 0.
+    'POST /owner-notify': async ({ key, text, cooldownMinutes }) => {
+      if (typeof key !== 'string' || !NOTIFY_KEY.test(key)) return [400, { error: 'key: 1–64 of a-z 0-9 _ . : -' }];
+      if (typeof text !== 'string' || !text.trim() || text.length > NOTIFY_TEXT_MAX) return [400, { error: `text: 1–${NOTIFY_TEXT_MAX} characters` }];
+      if (cooldownMinutes === undefined) return [200, { sent: await notifyOwner(key, text) }];
+      if (typeof cooldownMinutes !== 'number' || !Number.isFinite(cooldownMinutes) || cooldownMinutes < 0 || cooldownMinutes > NOTIFY_COOLDOWN_MAX_MIN) {
+        return [400, { error: `cooldownMinutes: 0–${NOTIFY_COOLDOWN_MAX_MIN}` }];
+      }
+      return [200, { sent: await notifyOwner(key, text, Math.round(cooldownMinutes * 60_000)) }];
+    },
+    // Right before the updater stops the bot: save what's playing now (the periodic save keeps running).
+    'POST /prepare-restart': async () => [200, { saved: await saveForRestart(client) }],
 
     'GET /presence': () => {
       const p = currentPresence(client);
@@ -252,7 +306,9 @@ function buildRoutes(client: Client<true>) {
     // While maintenance is on, the presence that was live right before it is
     // kept in 'savedPresence', so switching it off restores the exact old
     // card — even across a restart mid-maintenance.
-    'GET /maintenance': () => [200, { ...getMaintenance(), message: maintenanceMessage('en') }],
+    // `message` is the admin's own text (null = the translated default, shown as `defaultMessage`),
+    // so saving the form unchanged never stores the English default as a custom message.
+    'GET /maintenance': () => [200, { ...maintenanceView(), defaultMessage: maintenanceMessage('en') }],
     'POST /maintenance': ({ enabled, message }) => {
       const was = getMaintenance().enabled;
       if (enabled && !was) {
@@ -268,9 +324,9 @@ function buildRoutes(client: Client<true>) {
         if (saved) applyPresence(client, toPresenceData(saved));
         setConfig('savedPresence', null);
       }
-      const result = setMaintenance(enabled, message);
-      if (!result.enabled && was) rotatePresence(client);
-      return [200, { ...result, message: maintenanceMessage('en') }];
+      setMaintenance(enabled, message);
+      if (!getMaintenance().enabled && was) rotatePresence(client);
+      return [200, { ...maintenanceView(), defaultMessage: maintenanceMessage('en') }];
     },
 
     'POST /deploy-commands': async () => {
@@ -321,6 +377,17 @@ function buildRoutes(client: Client<true>) {
       await user.send(buildSetupCard(guild, guildLocale(guild.id, guild), user.id));
       return [200, { dm: 'sent' }];
     },
+    // The new weekly donation card (not live yet), DMed to one user only. guildId adds the panel + remove buttons.
+    'POST /preview/donate-card': async ({ userId, locale, guildId }) => {
+      if (typeof userId !== 'string' || !/^\d{17,20}$/.test(userId)) return [400, { error: 'userId required' }];
+      if (locale !== undefined && !isLocale(locale)) return [400, { error: "locale must be 'en' or 'tr'" }];
+      const guild = typeof guildId === 'string' ? cachedGuild(guildId) : undefined;
+      if (guildId !== undefined && guildId !== null && !guild) return [400, { error: 'guildId: guild not in cache' }];
+      const lang = isLocale(locale) ? locale : guild ? guildLocale(guild.id, guild) : 'en';
+      const user = await client.users.fetch(userId);
+      await user.send(await buildDonationCard(guild?.id ?? null, lang));
+      return [200, { dm: 'sent', locale: lang, guildId: guild?.id ?? null }];
+    },
     // One server's launch messages to one channel / one user, for checking before the real run.
     'POST /launch/preview': async ({ guildId, channelId, userId, activate, postToUser }) => {
       if (typeof guildId !== 'string') return [400, { error: 'guildId required' }];
@@ -347,25 +414,26 @@ function buildRoutes(client: Client<true>) {
       if (confirm !== 'UPDATE') return [400, { error: 'Send {"confirm":"UPDATE"} to start (or {"dryRun":true}).' }];
       return startUpdatePost(client) ? [202, { started: true }] : [409, { error: 'Already running', status: updatePostStatus() }];
     },
+    'POST /update-post/stop': () => { stopUpdatePost(); return [200, { stopping: updatePostStatus().running, status: updatePostStatus() }]; },
     'POST /update-post/preview': async ({ guildId, userId }) => {
       if (typeof guildId !== 'string' || typeof userId !== 'string') return [400, { error: 'guildId and userId required' }];
       return [200, { dm: await sendUpdatePreview(client, guildId, userId) }];
     },
-    'POST /welcome-all': async () => {
-      // sendSetupCard swallows its own DM failures
-      for (const guild of client.guilds.cache.values()) await sendSetupCard(guild);
-      return [200, { sent: client.guilds.cache.size, failed: 0, total: client.guilds.cache.size }];
-    },
+    // The setup card DMed to every server's admin, in the background (one per second); GET = progress.
+    'POST /welcome-all': () => startWelcomeAll(client) ? [202, { started: true }] : [409, { error: 'already_running' }],
+    'GET /welcome-all': () => [200, welcomeAllProgress()],
 
-    'POST /announce': async ({ title, message, color, footer }) => {
+    // The owner's embed in every server, in the background (one per second); GET = progress.
+    'POST /announce': ({ title, message, color, footer }) => {
       const msg = str(message);
       if (msg.length < 2) return [400, { error: 'Message required' }];
       if (msg.length > 4000) return [400, { error: 'Message too long' }];
-      const results = await sendCustomToAll(client, {
+      const started = startCustomToAll(client, {
         message: msg, title: str(title), footer: str(footer), color: typeof color === 'number' ? color : undefined
       });
-      return [200, { ok: true, ...results }];
-    }
+      return started ? [202, { started: true }] : [409, { error: 'already_running' }];
+    },
+    'GET /announce': () => [200, announceProgress()]
   };
 
   const guildRoutes: Record<string, (guildId: string, body: Body) => Promise<Reply> | Reply> = {
@@ -410,7 +478,7 @@ function buildRoutes(client: Client<true>) {
       const guild = cachedGuild(guildId);
       if (!guild) return [404, { error: 'Guild not in cache' }];
       setGuildSettings(guildId, { lastAnnouncementAt: null });
-      return [200, { ok: await sendAnnouncement(guild) }];
+      return [200, { ok: await sendAnnouncement(guild, null, { force: true }) }];
     },
     'POST /welcome': async guildId => {
       const guild = cachedGuild(guildId);
@@ -422,11 +490,11 @@ function buildRoutes(client: Client<true>) {
 
   return async (req: IncomingMessage): Promise<Reply> => {
     const method = req.method ?? 'GET';
-    const url = req.url ?? '/';
+    const [path = '/', query = ''] = (req.url ?? '/').split('?');
     const body = method === 'POST' ? await readBody(req) : {};
-    const route = routes[`${method} ${url}`];
-    if (route) return route(body);
-    const m = url.match(/^\/guild\/(\d+)(\/[a-z-]+)$/);
+    const route = routes[`${method} ${path}`];
+    if (route) return route(body, new URLSearchParams(query));
+    const m = path.match(/^\/guild\/(\d+)(\/[a-z-]+)$/);
     const guildRoute = m && guildRoutes[`${method} ${m[2]}`];
     if (guildRoute) return guildRoute(m[1]!, body);
     return [404, { error: 'Not found' }];
@@ -435,15 +503,55 @@ function buildRoutes(client: Client<true>) {
 
 const sha = (s: string) => createHash('sha256').update(s).digest();
 const ADMIN_SECRET = sha(config.internal.adminSecret);
-const PANEL_SECRET = config.internal.panelSecret ? sha(config.internal.panelSecret) : null;
+const PANEL_SECRET = panelSecret();
+const SUPPORT_SECRET = supportSecret();
 
-function callerRole(req: IncomingMessage): 'admin' | 'panel' | null {
+/** The website's secret, or null (panel off). One equal to the admin secret would make the website an admin: refused. */
+function panelSecret(): Buffer | null {
+  const own = config.internal.panelSecret;
+  if (!own) return null;
+  if (own === config.internal.adminSecret) {
+    console.error('❌ WEB_BOT_PANEL_SECRET is the same as OPS_BOT_ADMIN_SECRET: the web panel routes are off until it gets its own value');
+    return null;
+  }
+  return sha(own);
+}
+
+/** The Support bot's secret, or null (requests off). One shared with the admin or panel secret would open their routes' twin: refused. */
+function supportSecret(): Buffer | null {
+  const own = config.internal.supportSecret;
+  if (!own) return null;
+  if (own === config.internal.adminSecret || own === config.internal.panelSecret) {
+    console.error('❌ SUPPORT_BOT_SECRET is the same as the admin or panel secret: song requests are off until it gets its own value');
+    return null;
+  }
+  return sha(own);
+}
+
+function callerRole(req: IncomingMessage): 'admin' | 'panel' | 'support' | null {
   const given = req.headers['x-internal-secret'];
   if (typeof given !== 'string') return null;
   const hash = sha(given);
   if (timingSafeEqual(hash, ADMIN_SECRET)) return 'admin';
   if (PANEL_SECRET && timingSafeEqual(hash, PANEL_SECRET)) return 'panel';
+  if (SUPPORT_SECRET && timingSafeEqual(hash, SUPPORT_SECRET)) return 'support';
   return null;
+}
+
+/** The Support bot's routes. No SUPPORT_BOT_SECRET set = requests are off (403). */
+async function handleHome(req: IncomingMessage, role: ReturnType<typeof callerRole>): Promise<Reply> {
+  if (!SUPPORT_SECRET) return [403, { error: 'Requests are off' }];
+  if (role !== 'support') return [401, { error: 'Unauthorized' }];
+  if (req.method === 'GET' && req.url === '/home/room') return [200, homeRoom()];
+  if (req.method === 'POST' && req.url === '/home/request') {
+    const body = await readBody(req);
+    // Rule errors are replies too (HTTP 200); anything unexpected is "error" for the member, logged here.
+    return [200, await homeRequest(body.userId, body.url).catch(err => {
+      console.warn(`[HOME] request failed: ${errMsg(err)}`);
+      return { ok: false, error: 'error' } as const;
+    })];
+  }
+  return [404, { error: 'not_found' }];
 }
 
 export function startInternalServer(client: Client<true>, port: number): Server {
@@ -457,11 +565,12 @@ export function startInternalServer(client: Client<true>, port: number): Server 
       const body = req.method === 'POST' ? await readBody(req) : {};
       return await handlePanel(req.method ?? 'GET', url, body) ?? [404, { error: 'not_found' }];
     }
+    if (url.startsWith('/home/')) return handleHome(req, role);
     return role === 'admin' ? handle(req) : [401, { error: 'Unauthorized' }];
   };
   const server = http.createServer((req, res) => {
     withRequestId(requestId(req.headers['x-request-id']), () => route(req))
-      .catch((err): Reply => [500, { error: errMsg(err) || 'Internal error' }])
+      .catch((err): Reply => err instanceof BodyError ? [err.status, { error: err.message }] : [500, { error: errMsg(err) || 'Internal error' }])
       .then(([status, data]) => {
         res.writeHead(status, { 'Content-Type': 'application/json' });
         res.end(JSON.stringify(data));

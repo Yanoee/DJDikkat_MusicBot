@@ -16,21 +16,20 @@ import { config } from '../config.ts';
 import { LOCALES, t } from '../i18n/index.ts';
 import type { Locale } from '../i18n/index.ts';
 import { renderLaunch } from './banner-image.ts';
+import { memoPromise } from '../lib/memo.ts';
 
 const ACCENT = 0x3b82c4;
 const FLAGS: Record<Locale, string> = { en: '🇬🇧', tr: '🇹🇷' };
 const IMAGE = 'launch.png';
 const banners = new Map<Locale, Promise<Buffer>>();
 
-/** The banner in the message's language, drawn once per language. */
+/** The banner in the message's language, drawn once per language (a failed draw is tried again next time). */
 async function bannerFile(locale: Locale) {
-  if (!banners.has(locale)) {
-    banners.set(locale, renderLaunch({
-      kicker: t(locale, 'launch.img.kicker'), tagline: t(locale, 'launch.img.tagline'),
-      chips: t(locale, 'launch.img.chips').split(',').map(s => s.trim()), locale
-    }));
-  }
-  return new AttachmentBuilder(await banners.get(locale)!, { name: IMAGE });
+  const png = await memoPromise(banners, locale, () => renderLaunch({
+    kicker: t(locale, 'launch.img.kicker'), tagline: t(locale, 'launch.img.tagline'),
+    chips: t(locale, 'launch.img.chips').split(',').map(s => s.trim()), locale
+  }));
+  return new AttachmentBuilder(png, { name: IMAGE });
 }
 const text = (content: string) => new TextDisplayBuilder().setContent(content);
 const line = () => new SeparatorBuilder().setDivider(true).setSpacing(SeparatorSpacingSize.Small);

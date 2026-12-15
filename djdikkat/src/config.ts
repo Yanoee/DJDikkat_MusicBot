@@ -6,6 +6,7 @@
  * Author: Yanoee
  ************************************************************/
 import { join } from 'node:path';
+import type { Locale } from './i18n/index.ts';
 
 const env = process.env;
 /** Required settings that are absent; index.ts refuses to start if any are. */
@@ -26,9 +27,14 @@ const logDir = optional('COMMON_LOG_DIR', join(appsDir, 'logger'));
 export const config = {
   publicUrl: required('COMMON_PUBLIC_URL'),
   links: {
-    patreon: required('COMMON_PATREON_URL'),
     github: required('COMMON_GITHUB_URL'),
     topgg: required('COMMON_TOPGG_URL')
+  },
+  // Crypto donation addresses; an empty one is simply not shown.
+  donate: {
+    btc: optional('COMMON_DONATE_BTC', ''),
+    usdtTrc20: optional('COMMON_DONATE_USDT_TRC20', ''),
+    usdtBep20: optional('COMMON_DONATE_USDT_BEP20', '')
   },
 
   discordToken: required('BOT_DISCORD_TOKEN'),
@@ -36,6 +42,8 @@ export const config = {
   // Maintenance doesn't apply to these users, nor to anyone in the test server.
   ownerIds: optional('BOT_OWNER_IDS', optional('BOT_OWNER_ID', '')).split(',').map(s => s.trim()).filter(Boolean),
   testGuildId: optional('BOT_TEST_GUILD_ID', ''),
+  // The bot's own community server (music/home.ts: one 24/7 voice channel); '' = off.
+  homeGuildId: optional('COMMON_SUPPORT_GUILD_ID', ''),
 
   nodelink: {
     host: required('BOT_NODELINK_HOST'),
@@ -57,10 +65,17 @@ export const config = {
   internal: {
     port: int('COMMON_BOT_INTERNAL_PORT', 3001),
     adminSecret: required('OPS_BOT_ADMIN_SECRET'),
-    panelSecret: optional('WEB_BOT_PANEL_SECRET', '')
+    panelSecret: optional('WEB_BOT_PANEL_SECRET', ''),
+    // The Support bot's song requests (/home/* only); '' = requests off.
+    supportSecret: optional('SUPPORT_BOT_SECRET', '')
   },
   paths: {
     schema: join(appsDir, 'database', 'schema', 'bot.sql'),
     logFile: join(logDir, 'bot', 'bot.log')
   }
 };
+
+/** The official server, through the website's short link (counted as 'bot'). */
+export const serverUrl = () => `${config.publicUrl}/discord?from=bot`;
+/** The website's donate page in this language (/donate, /tr/donate). */
+export const donateUrl = (locale: Locale) => `${config.publicUrl}${locale === 'en' ? '' : `/${locale}`}/donate`;

@@ -13,7 +13,8 @@ import {
   PermissionFlagsBits, SeparatorBuilder, SeparatorSpacingSize, TextDisplayBuilder
 } from 'discord.js';
 import type { Guild, GuildMember, PartialGuildMember } from 'discord.js';
-import { createClaim } from './claims.ts';
+import { createClaim, hasUsedPanel } from './claims.ts';
+import { getConfig, setConfig } from './config-store.ts';
 import { getPermissions, panelLevel } from './access.ts';
 import { guildLocale } from './locale.ts';
 import { renderInvite } from '../ui/banner-image.ts';
@@ -55,13 +56,46 @@ export async function buildInvite(guild: Guild, level: 1 | 2, admin: string | nu
   return { components: [card], files: [new AttachmentBuilder(banner, { name: IMAGE })], flags: MessageFlags.IsComponentsV2 as const };
 }
 
+// A double-clicked Save (two requests that both see the person as new) or a role change
+// racing a save must not DM the invite twice: an invite in progress, or delivered in the
+// last minute, is answered with that same result. A failed one is forgotten at once.
+const REPEAT_MS = 60_000;
+const recentInvites = new Map<string, { at: number; result: Promise<boolean> }>();
+
 /** Sends the invite with a fresh one-time link. False when the DM can't be delivered or the hourly budget is used up. */
-export async function sendPanelInvite(guild: Guild, userId: string, level: 1 | 2, admin: string | null): Promise<boolean> {
+export function sendPanelInvite(guild: Guild, userId: string, level: 1 | 2, admin: string | null): Promise<boolean> {
+  const key = `${guild.id}:${userId}`;
+  const now = Date.now();
+  for (const [k, v] of recentInvites) if (now - v.at >= REPEAT_MS) recentInvites.delete(k);
+  const hit = recentInvites.get(key);
+  if (hit) return hit.result;
+  const result = deliverInvite(guild, userId, level, admin);
+  const entry = { at: now, result };
+  recentInvites.set(key, entry);
+  void result.then(ok => { if (!ok && recentInvites.get(key) === entry) recentInvites.delete(key); });
+  return result;
+}
+
+const INVITED_KEEP = 500;   // people remembered per server
+
+/** Did this person already get the invite here (or need none)? Lasts across restarts. */
+function invitedBefore(guildId: string, userId: string): boolean {
+  return !!getConfig('panelInvited')?.[guildId]?.includes(userId);
+}
+
+function rememberInvited(guildId: string, userId: string): void {
+  const all = getConfig('panelInvited') ?? {};
+  const list = (all[guildId] ?? []).filter(id => id !== userId);
+  setConfig('panelInvited', { ...all, [guildId]: [...list, userId].slice(-INVITED_KEEP) });
+}
+
+async function deliverInvite(guild: Guild, userId: string, level: 1 | 2, admin: string | null): Promise<boolean> {
   if (!budget(guild.id)) return false;
   try {
     const user = await guild.client.users.fetch(userId);
     const { token } = await createClaim(user, guild, INVITE_TTL_MS);
     await user.send(await buildInvite(guild, level, admin, `${config.publicUrl}/auth/invite#${token}`));
+    rememberInvited(guild.id, userId);
     return true;
   } catch (err) {
     console.warn(`[INVITE] guild=${guild.id} user=${userId} ${errMsg(err)}`);
@@ -104,12 +138,28 @@ export async function takeRole(guild: Guild, userId: string, roleId: string): Pr
   await member.roles.remove(roleId, 'DJ DIKKAT panel access removed').catch(err => console.warn(`[ACCESS] take role guild=${guild.id} user=${userId} ${errMsg(err)}`));
 }
 
-/** Someone just got a role on the Panel access list and had no panel access before: invite them. */
+/**
+ * Someone just got a role on the Panel access list and had no panel access before: invite them.
+ * The member cache is capped, so the old member is often partial (old roles unknown): then the
+ * saved state decides. A person on the list by name was invited when it was saved; someone the bot
+ * invited before, or who already signs in to the panel, gets nothing; anyone else gets the invite.
+ */
 export async function onPanelRoleGained(old: GuildMember | PartialGuildMember, member: GuildMember): Promise<void> {
-  if (old.partial || member.user.bot) return;   // without the old roles there's no telling what's new
-  const grants = getPermissions(member.guild.id).panel.filter(g => g.type === 'role');
-  if (!grants.some(g => member.roles.cache.has(g.id) && !old.roles.cache.has(g.id))) return;
-  if (panelLevel(old)) return;
+  if (member.user.bot) return;
+  const { panel } = getPermissions(member.guild.id);
+  const grants = panel.filter(g => g.type === 'role');
+  if (!grants.some(g => member.roles.cache.has(g.id))) return;
   const level = panelLevel(member);
-  if (level === 'full' || level === 'dj') await sendPanelInvite(member.guild, member.id, level === 'full' ? 1 : 2, null);
+  if (level !== 'full' && level !== 'dj') return;
+  if (!old.partial) {
+    if (!grants.some(g => member.roles.cache.has(g.id) && !old.roles.cache.has(g.id))) return;
+    if (panelLevel(old)) return;
+  } else {
+    if (panel.some(g => g.type === 'user' && g.id === member.id) || invitedBefore(member.guild.id, member.id)) return;
+    if (await hasUsedPanel(member.id).catch(() => true)) {
+      rememberInvited(member.guild.id, member.id);
+      return;
+    }
+  }
+  await sendPanelInvite(member.guild, member.id, level === 'full' ? 1 : 2, null);
 }

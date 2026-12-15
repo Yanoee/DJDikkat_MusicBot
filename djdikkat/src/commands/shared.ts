@@ -7,12 +7,14 @@
  ************************************************************/
 import { InteractionContextType, MessageFlags, PermissionFlagsBits, SlashCommandBuilder } from 'discord.js';
 import type {
-  AutocompleteInteraction, ButtonInteraction, ChatInputCommandInteraction, RepliableInteraction, SlashCommandOptionsOnlyBuilder, SlashCommandSubcommandsOnlyBuilder,
-  StringSelectMenuInteraction
+  AutocompleteInteraction, ButtonInteraction, ChatInputCommandInteraction, GuildMember, RepliableInteraction, SlashCommandOptionsOnlyBuilder,
+  SlashCommandSubcommandsOnlyBuilder, StringSelectMenuInteraction
 } from 'discord.js';
 import { getState } from '../music/state.ts';
 import type { GuildState } from '../music/state.ts';
 import { trackDm } from '../services/dm-store.ts';
+import { denial, panelLevel } from '../services/access.ts';
+import type { Denial } from '../services/access.ts';
 import { localizations, t, toLocale } from '../i18n/index.ts';
 import type { Locale, MessageKey, Vars } from '../i18n/index.ts';
 
@@ -53,6 +55,15 @@ export function edit(interaction: RepliableInteraction, key: MessageKey, vars?: 
 
 export function requester(interaction: RepliableInteraction) {
   return { requesterId: interaction.user.id, requesterTag: interaction.user.tag };
+}
+
+/**
+ * /playlist add and the card's "Add to playlist": the playlist rule, plus the
+ * website's own rule for changing a playlist (web panel access, DJ level or
+ * more), so Discord can't do what the panel wouldn't allow.
+ */
+export function playlistAddDenial(member: GuildMember, channelId: string | null): Denial | null {
+  return denial(member, 'playlist', channelId) ?? (panelLevel(member) ? null : { key: 'playlist.dj_only' });
 }
 
 export function canManageGuild(interaction: RepliableInteraction): boolean {

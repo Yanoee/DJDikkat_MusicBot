@@ -20,14 +20,14 @@ const HIGH_BANDS = [8, 9, 10, 11, 12, 13, 14];
 
 /** What each preset sends, and how fast songs run with it on (the website's clock needs that). */
 export const PRESETS: Record<FilterName, { filters: Record<string, unknown>; speed: number }> = {
-  bass:      { speed: 1, filters: { equalizer: eq(0.3, 0.25, 0.2, 0.12, 0.05, 0) } },
+  bass:      { speed: 1, filters: { equalizer: eq(0.24, 0.2, 0.14, 0.08, 0.03, 0) } },
   nightcore: { speed: 1.2, filters: { timescale: { speed: 1.2, pitch: 1.2, rate: 1 } } },
   vaporwave: { speed: 0.85, filters: { timescale: { speed: 0.85, pitch: 0.85, rate: 1 }, equalizer: eq(0.15, 0.1, 0.05) } },
   slowed:    { speed: 0.85, filters: { timescale: { speed: 0.85, pitch: 0.9, rate: 1 }, reverb: { mix: 0.3, roomSize: 0.7, damping: 0.4, width: 1 } } },
   '8d':      { speed: 1, filters: { rotation: { rotationHz: 0.2 } } },
   karaoke:   { speed: 1, filters: { karaoke: { level: 1, monoLevel: 1, filterBand: 220, filterWidth: 100 } } },
   soft:      { speed: 1, filters: { lowPass: { smoothing: 20 } } },
-  treble:    { speed: 1, filters: { equalizer: HIGH_BANDS.map(band => ({ band, gain: 0.2 })) } },
+  treble:    { speed: 1, filters: { equalizer: HIGH_BANDS.map(band => ({ band, gain: 0.14 })) } },
   echo:      { speed: 1, filters: { echo: { delay: 280, feedback: 0.35, mix: 0.4 } } }
 };
 

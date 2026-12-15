@@ -171,3 +171,65 @@ test('a failed token request is not cached', async () => {
   await assert.rejects(client.resolve(`https://open.spotify.com/track/${ID}`), /check client id/);
   assert.equal((await client.resolve(`https://open.spotify.com/track/${ID}`))[0]?.title, 'Song 2');
 });
+
+test('a ban is shared: another client on the same block stays away while it lasts', async () => {
+  const block = { until: 0 };
+  const calls: string[] = [];
+  const make = (route: (url: string) => Response) => createSpotifyClient({
+    fetch: async input => { calls.push(String(input)); return route(String(input)); },
+    sleep: async () => {},
+    credentials: () => ({ clientId: 'id', clientSecret: 'secret' }),
+    block
+  });
+  const first = make(url => url.includes('accounts') ? tokenRes() : json({}, 429, { 'retry-after': '3600' }));
+  const second = make(url => url.includes('accounts') ? tokenRes() : json(song(1)));
+  await assert.rejects(first.resolve(`https://open.spotify.com/track/${ID}`), UserError);
+  calls.length = 0;
+  await assert.rejects(second.resolve(`https://open.spotify.com/track/${ID}`),
+    (err: unknown) => err instanceof UserError && err.key === 'search.spotify_busy');
+  assert.ok(!calls.some(u => u.includes('/tracks/')), 'the second client never knocked');
+});
+
+test('a short ban from another client is waited out', async () => {
+  let clock = 1_000_000;
+  const block = { until: clock + 2000 };
+  const client = createSpotifyClient({
+    fetch: async input => (String(input).includes('accounts') ? tokenRes() : json(song(5))),
+    sleep: async ms => { clock += ms; },
+    now: () => clock,
+    credentials: () => ({ clientId: 'id', clientSecret: 'secret' }),
+    block
+  });
+  assert.equal((await client.resolve(`https://open.spotify.com/track/${ID}`))[0]?.title, 'Song 5');
+});
+
+test('retry: false never waits: one try on a 5xx, a short 429 becomes a ban for everyone on the block', async () => {
+  const block = { until: 0 };
+  let waits = 0;
+  const calls: string[] = [];
+  const client = (status: number, headers: Record<string, string> = {}) => createSpotifyClient({
+    fetch: async input => { calls.push(String(input)); return String(input).includes('accounts') ? tokenRes() : json({}, status, headers); },
+    sleep: async () => { waits += 1; },
+    credentials: () => ({ clientId: 'id', clientSecret: 'secret' }),
+    retry: false,
+    block
+  });
+  await assert.rejects(client(503).get(`/tracks/${ID}`), /HTTP 503/);
+  assert.equal(calls.filter(u => u.includes('/tracks/')).length, 1);
+  await assert.rejects(client(429, { 'retry-after': '1' }).get(`/tracks/${ID}`), UserError);
+  assert.equal(waits, 0);
+  assert.ok(block.until > Date.now());
+});
+
+test('a 400 on an item is no tracks, with a warning in the log', async () => {
+  const warned: string[] = [];
+  const warn = console.warn;
+  console.warn = (...args: unknown[]) => { warned.push(args.map(String).join(' ')); };
+  try {
+    const { client } = fake(url => url.includes('accounts') ? tokenRes() : json({ error: { status: 400 } }, 400));
+    assert.deepEqual(await client.resolve(`https://open.spotify.com/album/${ID}`, 5), []);
+  } finally {
+    console.warn = warn;
+  }
+  assert.ok(warned.some(line => line.includes('HTTP 400') && line.includes(`/albums/${ID}`)), warned.join('\n'));
+});

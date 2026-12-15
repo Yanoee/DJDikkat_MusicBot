@@ -16,9 +16,9 @@ import type { Player, Track } from 'shoukaku';
 import { peekState } from './state.ts';
 import type { GuildState } from './state.ts';
 import { tracksOf } from './search.ts';
-import { buildLine, isMilestone } from './radio-lines.ts';
+import { buildLine, isMilestone, sameArtist } from './radio-lines.ts';
 import type { LineData, LineKind, SongRef } from './radio-lines.ts';
-import { getFact } from './trivia.ts';
+import { getArtist, getFact } from './trivia.ts';
 import { jingleFor, JINGLE_MAX_MS } from './jingles.ts';
 import { upsertController } from '../ui/player-card.ts';
 import { getRadio, setRadioFeature } from '../services/features.ts';
@@ -38,7 +38,7 @@ const MIN_SONG_MS = 60_000;       // shorter songs get no host (the line would c
 const RESOLVE_TIMEOUT_MS = 4000;  // NodeLink loadtracks for the TTS / jingle track
 // Flowery renders on the first request and caches the result; the same
 // request again answers in ~0.2–0.5 s. Andrew (Azure) takes 7–12 s cold and
-// sometimes fails, Aykut (Cartesia) ~1.2 s. So lines are rendered ahead,
+// sometimes fails, Cartesia voices ~2 s. So lines are rendered ahead,
 // during the previous song (prepareNext), and a line built on the spot only
 // gets a short wait.
 const WARM_LIVE_MS = 4000;        // a line built when its song starts
@@ -52,6 +52,8 @@ const VOICE_MAX_MS = 25_000;      // hard stop for a line
 const STOCK_JINGLE_MAX_MS = 5000; // stock jingles are 3.0–3.8 s (a server's own: JINGLE_MAX_MS, 10 s)
 const VOICE_OVER_JINGLE_MS = 900; // the voice comes in over a stock jingle's dip (1.0–2.0 s)
 const DUCK_LEAD_MS = 500;         // the music is on its way down before the voice comes in
+const UNDUCK_TRIES = 3;           // a failed volume restore is tried again (else the music stays at 30)
+const UNDUCK_RETRY_MS = 1500;
 
 // Music volume while the host talks (NodeLink player volume, 100 = normal).
 const DUCK_VOLUME = 30;
@@ -62,13 +64,30 @@ const MIX_VOLUME: Record<Radio['volume'], number> = { quiet: 0.77, normal: 0.92,
 // Cadence (songs counted from the session's first one).
 const TRIVIA_EVERY = 10;
 const JINGLE_EVERY = 15;
+const LONG_SONG_MS = 8 * 60_000;  // songs this long can get a "long one" line
+
+// How long a line waits for the artist lookup (trivia.ts; cached, so mostly
+// instant): longer while rendering ahead, short when the song already started.
+const ARTIST_WAIT_AHEAD_MS = 5000;
+const ARTIST_WAIT_LIVE_MS = 2000;
+const PREV_ARTIST_WAIT_MS = 1500;  // the song before was looked up when it played
+
+// Sources whose author field is the real artist (not an uploader's channel).
+const STORE_SOURCES = new Set(['spotify', 'deezer', 'applemusic', 'tidal', 'qobuz', 'yandexmusic']);
 
 // Flowery looks voices up BY NAME (lowercased); an id in ?voice= is not
-// matched and silently becomes Flowery's default voice.
-const VOICE: Record<Locale, string> = {
-  en: 'Andrew',                         // Microsoft Azure, 3e7831ae-f785-51de-bbd0-510967e24e61
-  tr: 'Aykut - Friendly Companion'      // Cartesia, 04291332-2f60-5566-bd7a-d926541e1412
+// matched and silently becomes Flowery's default voice. Each language: the
+// voice, then a backup from another provider. Flowery drops voices now and
+// then (Aykut, the first TR voice, went in Nov 2026) and a missing name or a
+// dead id is answered in Flowery's default, an ENGLISH voice, so a voice is
+// only used while Flowery still lists it (see floweryVoices / voiceFor).
+const VOICES: Record<Locale, string[]> = {
+  en: ['Jeremy - Energetic Promoter', 'Andrew'],   // Cartesia, then Microsoft Azure
+  tr: ['Taylan - Expressive Voice', 'Ahmet']       // Cartesia, then Microsoft Azure
 };
+const VOICE_LIST_TTL_MS = 6 * 60 * 60_000;   // Flowery's voice list is checked again after this
+const VOICE_LIST_TIMEOUT_MS = 5000;
+const VOICE_LIST_RETRY_MS = 10 * 60_000;     // after a failed fetch: not again before this (each line would wait on it)
 const FLOWERY_UA = 'Mozilla/5.0 (compatible; RadioHost/1.0)';
 const FLOWERY_ORIGIN = 'https://api.flowery.pw';
 
@@ -88,10 +107,11 @@ interface Prepared { key: string; item: Item }
 
 interface Host {
   songs: number;              // songs started this session
-  greeted: boolean;
+  greeted: boolean;           // the greeting was tried (once per session, said or not)
   lastTrivia: number;         // song numbers of the last trivia / jingle actually played
   lastJingle: number;
   lastLine: string;           // so the same line doesn't come twice in a row
+  used: Set<string>;          // wordings said this session (radio-lines.ts rotates through all of them)
   lastSpokenAt: number;
   gen: number;                // bumped by every cancel / new song: async work from before stops
   timer: NodeJS.Timeout | null;
@@ -107,7 +127,7 @@ const hosts = new Map<string, Host>();
 function host(guildId: string): Host {
   let h = hosts.get(guildId);
   if (!h) {
-    h = { songs: 0, greeted: false, lastTrivia: 0, lastJingle: 0, lastLine: '', lastSpokenAt: 0, gen: 0, timer: null, layers: [], ducked: null, volumeOps: Promise.resolve(), prepared: null, preparing: null };
+    h = { songs: 0, greeted: false, lastTrivia: 0, lastJingle: 0, lastLine: '', used: new Set(), lastSpokenAt: 0, gen: 0, timer: null, layers: [], ducked: null, volumeOps: Promise.resolve(), prepared: null, preparing: null };
     hosts.set(guildId, h);
   }
   return h;
@@ -176,12 +196,14 @@ export function musicVolume(guildId: string): number | undefined {
  * flight at once (a duck, then a skip's restore) can reach NodeLink in either
  * order, and a 30 landing last leaves every song after it quiet. update(…,
  * true) instead of setGlobalVolume: Shoukaku's plain update marks its player
- * unpaused, which a restore racing a pause would get wrong.
+ * unpaused, which a restore racing a pause would get wrong. True once sent.
  */
-function setVolume(guildId: string, h: Host, player: Player, volume: number, what: string): Promise<void> {
-  const op = h.volumeOps.then(() => player.update({ volume }, true))
-    .catch(err => console.warn(`[RADIO] guild=${guildId} ${what}: ${errMsg(err)}`));
-  h.volumeOps = op;
+function setVolume(guildId: string, h: Host, player: Player, volume: number, what: string): Promise<boolean> {
+  const op = h.volumeOps.then(() => player.update({ volume }, true)).then(() => true, err => {
+    console.warn(`[RADIO] guild=${guildId} ${what}: ${errMsg(err)}`);
+    return false;
+  });
+  h.volumeOps = op.then(() => {});
   return op;
 }
 
@@ -195,13 +217,79 @@ function unduck(guildId: string, h: Host): void {
   const player = h.ducked;
   if (!player) return;
   h.ducked = null;
-  // A player that's no longer ours (lost, disconnected) isn't touched: a new
-  // one starts at 100 and transitions.ts sends musicVolume() to it.
-  if (peekState(guildId)?.player !== player) return;
-  void setVolume(guildId, h, player, 100, 'volume not restored');
+  void restoreVolume(guildId, h, player);
+}
+
+/**
+ * Puts the music back to 100, trying again when NodeLink didn't take it (a
+ * blip there would leave every song after it at 30). A player that's no
+ * longer ours (lost, disconnected) isn't touched: a new one starts at 100 and
+ * transitions.ts sends musicVolume() to it. Ducked again meanwhile = that
+ * line owns the volume now and restores it itself.
+ */
+async function restoreVolume(guildId: string, h: Host, player: Player): Promise<void> {
+  for (let attempt = 0; attempt < UNDUCK_TRIES; attempt++) {
+    if (attempt) await delay(UNDUCK_RETRY_MS);
+    if (h.ducked || peekState(guildId)?.player !== player) return;
+    if (await setVolume(guildId, h, player, 100, attempt + 1 < UNDUCK_TRIES ? 'volume not restored, trying again' : 'volume not restored')) return;
+  }
 }
 
 // ── TTS ─────────────────────────────────────────────────────
+
+/** Flowery's voices: lowercase name → ids (a few names exist twice). */
+let voiceList: { at: number; ids: Map<string, Set<string>> } | null = null;
+let voiceListLoad: Promise<void> | null = null;
+let voiceListFailedAt = 0;
+const warnedVoices = new Set<string>();
+
+/**
+ * Flowery's current voice list, fetched at most every 6 h; the last good one
+ * when Flowery can't be reached, else null. After a failed fetch it isn't
+ * asked again for 10 minutes, so a Flowery outage doesn't cost every line a
+ * 5 s wait.
+ */
+async function floweryVoices(): Promise<Map<string, Set<string>> | null> {
+  if (voiceList && Date.now() - voiceList.at < VOICE_LIST_TTL_MS) return voiceList.ids;
+  if (Date.now() - voiceListFailedAt < VOICE_LIST_RETRY_MS) return voiceList?.ids ?? null;
+  voiceListLoad ??= (async () => {
+    let ok = false;
+    try {
+      const res = await fetch(`${FLOWERY_ORIGIN}/v1/tts/voices`, {
+        headers: { 'User-Agent': FLOWERY_UA, Accept: 'application/json' }, signal: AbortSignal.timeout(VOICE_LIST_TIMEOUT_MS)
+      });
+      if (!res.ok) { await res.body?.cancel().catch(() => {}); return; }
+      const body = await res.json() as { voices?: { id?: unknown; name?: unknown }[] };
+      const ids = new Map<string, Set<string>>();
+      for (const v of Array.isArray(body?.voices) ? body.voices : []) {
+        if (typeof v?.name !== 'string' || (typeof v.id !== 'string' && typeof v.id !== 'number')) continue;
+        const key = v.name.toLowerCase();
+        ids.set(key, (ids.get(key) ?? new Set()).add(String(v.id)));
+      }
+      if (ids.size) { voiceList = { at: Date.now(), ids }; ok = true; }
+    } catch {
+      // Unreachable or not JSON: keep the last list (or none) and try again after the backoff.
+    } finally {
+      if (!ok) voiceListFailedAt = Date.now();
+      voiceListLoad = null;
+    }
+  })();
+  await voiceListLoad;
+  return voiceList?.ids ?? null;
+}
+
+/** Once per voice and reason, so a dropped voice shows in the log without flooding it. */
+function warnVoice(name: string, why: string): void {
+  const key = `${name}\0${why}`;
+  if (warnedVoices.has(key)) return;
+  warnedVoices.add(key);
+  console.warn(`[RADIO] voice "${name}" skipped: ${why}`);
+}
+
+/** The voice id in NodeLink's Flowery URL (what Flowery will really be asked for). */
+function sentVoiceId(uri: string): string | null {
+  try { return new URL(uri).searchParams.get('voice'); } catch { return null; }
+}
 
 async function resolveOne(player: Player, identifier: string): Promise<Track | null> {
   const res = await within(player.node.rest.resolve(identifier), RESOLVE_TIMEOUT_MS);
@@ -232,24 +320,42 @@ async function render(uri: string, ms: number): Promise<boolean> {
 }
 
 /**
- * The line as a playable track: Flowery in the server's language, rendered
- * within `warmMs`; otherwise Google TTS for English (NodeLink's Google TTS
- * speaks one configured language, en-US, so Turkish lines don't fall back);
- * null = nothing to say.
+ * The line as a playable track: the server language's first Flowery voice
+ * that Flowery still lists and that renders within `warmMs` (all tries share
+ * it); otherwise Google TTS for English (NodeLink's Google TTS speaks one
+ * configured language, en-US, so Turkish lines don't fall back);
+ * null = nothing to say. Never Flowery's English default for another language.
  */
 async function voiceFor(player: Player, text: string, locale: Locale, warmMs: number): Promise<Voice | null> {
-  const flowery = await resolveOne(player, `ftts://${encodeURIComponent(text)}?voice=${encodeURIComponent(VOICE[locale])}`);
-  if (flowery?.info.uri && await render(flowery.info.uri, warmMs)) return { encoded: flowery.encoded, source: 'flowery' };
+  const until = Date.now() + warmMs;
+  const known = await floweryVoices();
+  for (const name of VOICES[locale]) {
+    const ids = known?.get(name.toLowerCase());
+    if (known && !ids) { warnVoice(name, 'Flowery no longer lists it'); continue; }
+    const flowery = await resolveOne(player, `ftts://${encodeURIComponent(text)}?voice=${encodeURIComponent(name)}`);
+    const uri = flowery?.info.uri;
+    if (!flowery || !uri) continue;
+    // NodeLink keeps its own copy of the voice list: a stale one sends a dead id, which Flowery reads in its default voice.
+    const sent = sentVoiceId(uri);
+    if (ids && (!sent || !ids.has(sent))) { warnVoice(name, `NodeLink asks Flowery for voice id ${sent ?? 'none'}`); continue; }
+    if (await render(uri, Math.max(1000, until - Date.now()))) return { encoded: flowery.encoded, source: 'flowery' };
+  }
   if (locale !== 'en') return null;
-  const google = await resolveOne(player, `gtts:${text}`);
+  // Encoded like the Flowery identifier: a "?", "#" or "%" in a title would otherwise cut the line short.
+  const google = await resolveOne(player, `gtts:${encodeURIComponent(text)}`);
   return google ? { encoded: google.encoded, source: 'gtts' } : null;
 }
 
 // ── What to say ─────────────────────────────────────────────
 
-/** What song number `n` gets, or null for nothing. */
+/**
+ * What song number `n` gets, or null for nothing. The greeting's jingle keeps
+ * to the same cadence as every other (the session's first jingle, or one
+ * JINGLE_EVERY songs after the last), so a greeting that can't be said never
+ * brings a jingle along song after song.
+ */
 function plan(n: number, h: Host, radio: Radio): Plan | null {
-  if (!h.greeted) return { kind: 'greeting', jingle: radio.jingles };
+  if (!h.greeted) return { kind: 'greeting', jingle: radio.jingles && (h.lastJingle === 0 || n - h.lastJingle >= JINGLE_EVERY) };
   if (radio.every === 0) return null;   // only the session's first song
   const milestone = isMilestone(n);
   if (!milestone && (n - 1) % radio.every !== 0) return null;
@@ -264,21 +370,46 @@ function plan(n: number, h: Host, radio: Radio): Plan | null {
 const talkable = (track: QueueTrack | null | undefined): track is QueueTrack =>
   !!track && !track.info.isStream && track.info.length >= MIN_SONG_MS;
 
-/** The requester's server nickname as the host should say it; undefined = names are off, null = "a listener". */
+/**
+ * The requester's server nickname as the host should say it; undefined = no
+ * name to say (names are off, or autoplay picked it: nobody asked for it),
+ * null = "a listener".
+ */
 function requesterName(state: GuildState, guildId: string, track: QueueTrack, radio: Radio): string | null | undefined {
-  if (!radio.names) return undefined;
-  if (track.autoplay || !track.requesterId) return null;
+  if (!radio.names || track.autoplay) return undefined;
+  if (!track.requesterId) return null;
   const guild = state.client?.guilds.cache.get(guildId);
   const member = guild?.members.cache.get(track.requesterId);
   return speakableName(member?.displayName ?? track.requesterTag, guild);
 }
 
-function songRef(state: GuildState, guildId: string, track: QueueTrack, radio: Radio): SongRef {
-  return { title: track.info.title, author: track.info.author, name: requesterName(state, guildId, track, radio) };
+/**
+ * Who sings it, only when we're sure: a music store's own artist field, a
+ * YouTube "Artist - Topic" / VEVO channel, or a Spotify / Wikipedia match
+ * (trivia.ts). An uploader's channel name never counts. Null = not sure.
+ */
+async function confirmedArtist(track: QueueTrack, locale: Locale, waitMs: number): Promise<string | null> {
+  const { sourceName, author } = track.info;
+  if (STORE_SOURCES.has(sourceName ?? '') && author?.trim()) return author.trim();
+  if (author && /\s-\s*topic\s*$/i.test(author)) return author.replace(/\s*-\s*topic\s*$/i, '').trim() || null;
+  const found = await getArtist(track, locale, waitMs).catch(() => null);
+  if (found) return found;
+  // "PinkFloydVEVO" → "Pink Floyd".
+  if (author && /vevo\s*$/i.test(author)) return author.replace(/vevo\s*$/i, '').replace(/(\p{Ll})(\p{Lu})/gu, '$1 $2').trim() || null;
+  return null;
 }
 
-/** A normal line: who asked for it, what autoplay found, what was just on, or plain "up next". */
-function normalKind(song: QueueTrack, prev: QueueTrack | null, radio: Radio): LineKind {
+async function songRef(state: GuildState, guildId: string, track: QueueTrack, radio: Radio, locale: Locale, waitMs: number): Promise<SongRef> {
+  return {
+    title: track.info.title, author: track.info.author, name: requesterName(state, guildId, track, radio),
+    artist: await confirmedArtist(track, locale, waitMs), minutes: track.info.length / 60_000
+  };
+}
+
+/** A normal line: same artist again, a long song, who asked for it, what autoplay found, what was just on, or plain "up next". */
+function normalKind(song: QueueTrack, prev: QueueTrack | null, radio: Radio, data: LineData): LineKind {
+  if (prev && sameArtist(data.song?.artist, data.prev?.artist) && Math.random() < 0.8) return 'same_artist';
+  if (song.info.length >= LONG_SONG_MS && Math.random() < 0.6) return 'long_song';
   if (song.autoplay) return 'autoplay';
   const roll = Math.random();
   if (radio.names && song.requesterId && roll < 0.4) return 'request';
@@ -294,19 +425,24 @@ async function buildItem(guildId: string, state: GuildState, player: Player, n: 
   const radio = getRadio(guildId);
   const locale = guildLocaleVia(state.client, guildId);
   const h = host(guildId);
-  const data: LineData = { song: songRef(state, guildId, song, radio), avoid: h.lastLine };
-  if (prev) data.prev = songRef(state, guildId, prev, radio);
+  const artistWait = warmMs >= WARM_AHEAD_MS ? ARTIST_WAIT_AHEAD_MS : ARTIST_WAIT_LIVE_MS;
+  const [songData, prevData] = await Promise.all([
+    songRef(state, guildId, song, radio, locale, artistWait),
+    prev ? songRef(state, guildId, prev, radio, locale, PREV_ARTIST_WAIT_MS) : null
+  ]);
+  const data: LineData = { song: songData, avoid: h.lastLine, used: h.used };
+  if (prevData) data.prev = prevData;
   if (song.autoplayFrom) data.seed = { title: song.autoplayFrom };
-  let kind: LineKind = p.kind === 'normal' ? normalKind(song, prev, radio) : p.kind;
+  let kind: LineKind = p.kind === 'normal' ? normalKind(song, prev, radio, data) : p.kind;
   if (kind === 'greeting') {
     const name = state.client?.guilds.cache.get(guildId)?.name;
     if (name) data.server = name;
   }
   if (kind === 'milestone') data.count = n;
   if (kind === 'trivia') {
-    const fact = await getFact(song, locale).catch(() => null);
+    const fact = await getFact(song, locale, guildId).catch(() => null);
     if (fact) data.fact = fact;
-    else kind = normalKind(song, prev, radio);
+    else kind = normalKind(song, prev, radio, data);
   }
   const text = buildLine(kind, data, locale);
   return { song: n, kind, jingle: p.jingle, text, voice: voiceFor(player, text, locale, warmMs).catch(() => null) };
@@ -396,27 +532,38 @@ async function watchLayer(guildId: string, h: Host, gen: number, player: Player,
 }
 
 /**
- * Plays the item over the song, music down meanwhile. With a jingle: a stock
- * one has a dip at 1–2 s made for the voice, so the voice comes in 0.9 s
- * after it starts, over it; a server's own jingle (unknown shape, up to 10 s)
- * plays first and the voice follows. These two are the only layers that ever
- * play together; an item never overlaps another (cancelRadio clears all).
+ * Plays the item over the song, music down meanwhile. Nothing happens (no
+ * duck, no jingle) unless the voice is ready: a jingle with no line after it
+ * is just noise. With a jingle: a stock one has a dip at 1–2 s made for the
+ * voice, so the voice comes in 0.9 s after it starts, over it; a server's own
+ * jingle (unknown shape, up to 10 s) plays first and the voice follows. These
+ * two are the only layers that ever play together; an item never overlaps
+ * another (cancelRadio clears all). `latestAt`: the voice must start by then
+ * (the song's 20 s mark), checked again once the voice is ready.
  */
-async function perform(guildId: string, h: Host, gen: number, player: Player, track: QueueTrack, item: Item, warmMs: number, onSpeak?: () => void): Promise<boolean> {
+async function perform(guildId: string, h: Host, gen: number, player: Player, track: QueueTrack, item: Item, warmMs: number, onSpeak?: () => void, latestAt?: number): Promise<boolean> {
   const radio = getRadio(guildId);
   const volume = MIX_VOLUME[radio.volume];
   const ok = () => stillOn(guildId, h, gen, player, track);
+  const late = (aheadMs = 0) => latestAt !== undefined && Date.now() + aheadMs > latestAt;
   const watching: Promise<void>[] = [];
   try {
-    const jingleId = item.jingle ? jingleFor(guildId, radio) : null;
+    const voice = await within(item.voice, warmMs);
+    if (!voice || !ok()) return false;
+    if (late()) return false;
+    let jinglePlayed = false;
+    const picked = item.jingle ? jingleFor(guildId, radio) : null;
+    const stock = !!picked?.startsWith('/');
+    // A server's own jingle plays before the voice: without room for all of it, the line comes alone.
+    const jingleId = picked && (stock || !late(JINGLE_MAX_MS)) ? picked : null;
     if (jingleId) {
-      const stock = jingleId.startsWith('/');
       const jingle = await resolveOne(player, jingleId);
       if (jingle && ok()) {
         await duck(guildId, h, player);
         await delay(DUCK_LEAD_MS);
         const id = ok() ? await startLayer(guildId, h, gen, player, jingle.encoded, volume) : null;
         if (id) {
+          jinglePlayed = true;
           h.lastJingle = item.song;
           const done = watchLayer(guildId, h, gen, player, id, stock ? STOCK_JINGLE_MAX_MS : JINGLE_MAX_MS);
           if (stock) {
@@ -426,8 +573,9 @@ async function perform(guildId: string, h: Host, gen: number, player: Player, tr
         }
       }
     }
-    const voice = await within(item.voice, warmMs);
-    if (!voice || !ok()) return false;
+    if (!ok()) return false;
+    // Too far into the song now (a slow jingle load): no voice, unless its jingle already played.
+    if (!jinglePlayed && late()) return false;
     if (h.ducked !== player) {
       await duck(guildId, h, player);
       await delay(DUCK_LEAD_MS);
@@ -437,9 +585,8 @@ async function perform(guildId: string, h: Host, gen: number, player: Player, tr
     if (!id) return false;
     h.lastLine = item.text;
     h.lastSpokenAt = Date.now();
-    if (item.kind === 'greeting') h.greeted = true;
     if (item.kind === 'trivia') h.lastTrivia = item.song;
-    console.debug(`[RADIO] guild=${guildId} song=${item.song} ${item.kind}${item.jingle ? '+jingle' : ''} voice=${voice.source} "${item.text}"`);
+    console.debug(`[RADIO] guild=${guildId} song=${item.song} ${item.kind}${jinglePlayed ? '+jingle' : ''} voice=${voice.source} "${item.text}"`);
     onSpeak?.();
     watching.push(watchLayer(guildId, h, gen, player, id, VOICE_MAX_MS));
     return true;
@@ -458,14 +605,19 @@ async function run(guildId: string, h: Host, gen: number, n: number, p: Plan): P
   if (!getRadio(guildId).enabled || maintenanceBlocks('', guildId)) return;
   const position = await nodeOnSong(guildId, h, gen, player, track);
   if (position === null || position > LATEST_START_MS) return;
+  // Wall clock of the song's 20 s mark: building the line and waiting for its voice take time too.
+  const latestAt = Date.now() - position + LATEST_START_MS;
   // Rendered ahead during the previous song when it was the song we expected.
   const prev = state.played[1] ?? null;
-  const ready = h.prepared?.key === prepKey(n, track, prev) ? h.prepared.item : null;
+  // A greeting rendered ahead is only used while the greeting is still due (it's tried once).
+  const ready = h.prepared?.key === prepKey(n, track, prev) && (h.prepared.item.kind === 'greeting') === (p.kind === 'greeting') ? h.prepared.item : null;
   h.prepared = null;
   const warmMs = ready ? WARM_LIVE_MS : p.kind === 'greeting' ? WARM_FIRST_MS : WARM_LIVE_MS;
   const item = ready ?? await buildItem(guildId, state, player, n, p, track, prev, warmMs);
   if (!stillOn(guildId, h, gen, player, track)) return;
-  await perform(guildId, h, gen, player, track, item, warmMs);
+  // One try per session: a greeting that can't be said (no voice, too late) isn't tried again on every song.
+  if (item.kind === 'greeting') h.greeted = true;
+  await perform(guildId, h, gen, player, track, item, warmMs, undefined, latestAt);
 }
 
 // ── Rendering ahead ─────────────────────────────────────────
@@ -538,14 +690,22 @@ export function resetRadio(guildId: string): void {
 }
 
 /**
- * Playback came back after a restart: the session goes on, so no greeting.
+ * Playback came back after a restart: the session goes on, so no greeting,
+ * and the song count (milestones, trivia / jingle cadence) carries on from
+ * `songsPlayed`: radioSongCount() as saved before the restart (player.ts
+ * falls back to the played list's length for an older save).
  * (A kept player that a cut line left turned down gets its volume back from
  * applyTransitions, which sends musicVolume().)
  */
 export function radioResumed(guildId: string, songsPlayed: number): void {
   const h = host(guildId);
   h.greeted = true;
-  h.songs = Math.max(h.songs, songsPlayed);
+  if (Number.isFinite(songsPlayed) && songsPlayed > 0) h.songs = Math.max(h.songs, Math.floor(songsPlayed));
+}
+
+/** Songs started this session, for the restart save (SavedPlayback.radioSongs); 0 when the radio never counted any. */
+export function radioSongCount(guildId: string): number {
+  return hosts.get(guildId)?.songs ?? 0;
 }
 
 // ── Settings / test ─────────────────────────────────────────

@@ -16,11 +16,17 @@
 import { cleanTitle } from './autoplay.ts';
 import type { Locale } from '../i18n/index.ts';
 
-export type LineKind = 'next' | 'after' | 'request' | 'autoplay' | 'greeting' | 'milestone' | 'trivia' | 'jingle_tag';
-export const LINE_KINDS: readonly LineKind[] = ['next', 'after', 'request', 'autoplay', 'greeting', 'milestone', 'trivia', 'jingle_tag'];
+export type LineKind = 'next' | 'after' | 'request' | 'autoplay' | 'greeting' | 'milestone' | 'trivia' | 'jingle_tag' | 'same_artist' | 'long_song';
+export const LINE_KINDS: readonly LineKind[] = ['next', 'after', 'request', 'autoplay', 'greeting', 'milestone', 'trivia', 'jingle_tag', 'same_artist', 'long_song'];
 
-/** A song as the player knows it. `name`: the requester, already cleaned (speakable.ts); null = say "a listener". */
-export interface SongRef { title: string; author?: string; name?: string | null }
+/**
+ * A song as the player knows it. `name`: the requester, already cleaned
+ * (speakable.ts); null = say "a listener". `artist`: the confirmed singer
+ * (radio.ts: Spotify, a "- Topic" channel, a trivia match); null = not sure,
+ * so no artist is said (a random upload is never "by xXGamer99Xx");
+ * undefined = guess from the title / channel as before. `minutes`: the song's length.
+ */
+export interface SongRef { title: string; author?: string; name?: string | null; artist?: string | null; minutes?: number }
 
 /** Trivia fact from trivia.ts (§4). Only the shape is needed here. */
 export interface FactLike { kind: string; data: Record<string, string> }
@@ -34,6 +40,18 @@ export interface LineData {
   fact?: FactLike;       // ('trivia')
   now?: Date;            // greeting time; default: now
   avoid?: string;        // the last line spoken, so the same one doesn't come twice in a row
+  /**
+   * The wordings said so far this session (radio.ts keeps one per server):
+   * a wording isn't used again until every other one that fits was, so the
+   * host doesn't sound the same. buildLine adds what it picks.
+   */
+  used?: Set<string>;
+}
+
+/** Same artist, ignoring case, accents and punctuation ("Pink Floyd" = "pink floyd"). */
+export function sameArtist(a: string | null | undefined, b: string | null | undefined): boolean {
+  const key = (s: string) => s.normalize('NFKD').replace(/\p{M}/gu, '').toLowerCase().replace(/[^\p{L}\p{N}]+/gu, ' ').trim();
+  return !!a && !!b && key(a).length > 0 && key(a) === key(b);
 }
 
 export type Rng = () => number;
@@ -270,19 +288,21 @@ const LISTENER_TR: Record<TrCase | 'nom', string> = {
 
 // ── Line building ───────────────────────────────────────────
 
-interface Song { t: string; a: string | null; ctx: string; name: string | null | undefined }
+interface Song { t: string; a: string | null; ctx: string; name: string | null | undefined; min: number | null }
 interface Ctx {
   song: Song | null; prev: Song | null; seed: Song | null;
-  server: string | null; count: number; fact: FactLike | null; hour: number | null;
+  server: string | null; count: number; fact: FactLike | null; hour: number | null; year: number;
 }
 type Tpl = (c: Ctx) => string | null | undefined | false | '';
 
 const toSong = (ref: SongRef | undefined, locale: Locale): Song | null => {
   if (!ref?.title) return null;
-  const { title, artist } = speakSong(ref.title, ref.author ?? '', locale);
+  const spoken = speakSong(ref.title, ref.author ?? '', locale);
   // A title of only emojis / symbols / a link leaves nothing to say: no "coming in right now: ."
-  if (!/[\p{L}\p{N}]/u.test(title)) return null;
-  return { t: title, a: artist, ctx: `${ref.title} ${ref.author ?? ''}`, name: ref.name };
+  if (!/[\p{L}\p{N}]/u.test(spoken.title)) return null;
+  const artist = ref.artist === undefined ? spoken.artist : ref.artist ? speakArtist(ref.artist, locale) : null;
+  const min = ref.minutes !== undefined && ref.minutes >= 1 ? Math.floor(ref.minutes) : null;
+  return { t: spoken.title, a: artist, ctx: `${ref.title} ${ref.artist ?? ref.author ?? ''}`, name: ref.name, min };
 };
 
 /** Turkish case form of a song title / artist, null when unsure. */
@@ -292,6 +312,7 @@ const tA = (s: Song | null, k: TrCase) => (s?.a ? trSuffix(s.a, k, s.ctx) : null
 const tN = (name: string | null | undefined, k: TrCase | 'nom') =>
   name ? (k === 'nom' ? name : trSuffix(name, k, name)) : LISTENER_TR[k];
 const enN = (name: string | null | undefined) => name || 'a listener';
+const trNom = (name: string | null | undefined) => name || LISTENER_TR.nom;
 
 /** Uppercase first letter; Turkish-aware (i → İ) only in Turkish lines, so an English "isabel" isn't "İsabel". */
 const cap = (text: string, locale: Locale = 'tr') => text.charAt(0).toLocaleUpperCase(locale === 'tr' ? 'tr' : 'en') + text.slice(1);
@@ -304,6 +325,8 @@ function istanbulHour(now: Date): number {
   return Number(h) % 24;
 }
 
+// Lines with an artist (c.song.a / c.prev.a) only come up when the artist is
+// confirmed (SongRef.artist); otherwise the host uses the ones without.
 const EN: Record<LineKind, Tpl[]> = {
   next: [
     c => c.song && `Up next... coming in right now: ${c.song.t}.`,
@@ -313,8 +336,43 @@ const EN: Record<LineKind, Tpl[]> = {
     c => c.song && `Keep it locked... this is ${c.song.t}.`,
     c => c.song && `Next up on D J Dikkat... ${c.song.t}.`,
     c => c.song && `No breaks, no waiting... ${c.song.t}, right now.`,
-    c => c.song?.a && `Right on time... here's ${c.song.a}, with ${c.song.t}.`
+    c => c.song?.a && `Right on time... here's ${c.song.a}, with ${c.song.t}.`,
+    c => c.song && `Alright, here's one you'll want to turn up... ${c.song.t}.`,
+    c => c.song && `Settle in, this is a good one... ${c.song.t}.`,
+    c => c.song && `Okay, let's keep this going... here comes ${c.song.t}.`,
+    c => c.song && `You're tuned in to D J Dikkat, and this is ${c.song.t}.`,
+    c => c.song && `No talking over this one, I promise... ${c.song.t}.`,
+    c => c.song && `Next on the playlist... ${c.song.t}. Enjoy.`,
+    c => c.song && `Let's change gears a little... here's ${c.song.t}.`,
+    c => c.song && `This next one is a favourite around here... ${c.song.t}.`,
+    c => c.song && `Here it comes... ${c.song.t}.`,
+    c => c.song && `Volume up, everybody... this is ${c.song.t}.`,
+    c => c.song && `Let's roll... ${c.song.t}, right now.`,
+    c => c.song && `Fresh off the queue... ${c.song.t}.`,
+    c => c.song && `Ready? Here's ${c.song.t}.`,
+    c => c.song && `The next one's a good one... ${c.song.t}.`,
+    c => c.song && `Coming at you right now... ${c.song.t}.`,
+    c => c.song && `And the music keeps on playing... here's ${c.song.t}.`,
+    c => c.song && `Let's hear it... ${c.song.t}.`,
+    c => c.song && `Stay with me for this one... ${c.song.t}.`,
+    c => c.song && `On the air right now... ${c.song.t}.`,
+    c => c.song && `Here's a song for you... ${c.song.t}.`,
+    c => c.song && `Don't go anywhere... ${c.song.t} is on.`,
+    c => c.song && `Let's keep the good times going... ${c.song.t}.`,
+    c => c.song?.a && `Here's ${c.song.t}, from ${c.song.a}.`,
+    c => c.song?.a && `Now playing on D J Dikkat... ${c.song.a}, and ${c.song.t}.`,
+    c => c.song?.a && `One of the greats... ${c.song.a}. This is ${c.song.t}.`,
+    c => c.song?.a && `Give it up for ${c.song.a}... here's ${c.song.t}.`,
+    c => c.song?.a && `Coming up right now, from ${c.song.a}... ${c.song.t}. Turn it up!`,
+    c => c.song?.a && `If you know ${c.song.a}, you know this one... ${c.song.t}.`,
+    c => c.song?.a && `Here's some ${c.song.a} for you... ${c.song.t}.`,
+    c => c.song?.a && `${c.song.a} is up next... with ${c.song.t}.`,
+    c => c.song?.a && `Time for ${c.song.a}... this is ${c.song.t}.`,
+    c => c.song?.a && `Let's hear from ${c.song.a}... here's ${c.song.t}.`,
+    c => c.song?.a && `Next, a little ${c.song.a}... ${c.song.t}.`
   ],
+  // Whole lines. Most "after" lines are built from two parts instead: an
+  // EN_OUT sentence about the song that ended + a "next" line (see lineFor).
   after: [
     c => c.prev && c.song && `That was ${c.prev.t}${by(c.prev)}. Up next... coming in right now: ${c.song.t}.`,
     c => c.prev && c.song && `You just heard ${c.prev.t}. Keep it here... ${c.song.t} is next.`,
@@ -323,7 +381,11 @@ const EN: Record<LineKind, Tpl[]> = {
     c => c.prev && c.song && `From ${c.prev.t}... straight into ${c.song.t}. Stay with us.`,
     c => c.prev?.a && c.song && `${c.prev.a}, with ${c.prev.t}. And coming in right now... ${c.song.t}.`,
     c => c.prev && c.prev.name !== undefined && c.song && `That was ${c.prev.t}, ${enN(c.prev.name)}'s pick. And now... ${c.song.t}.`,
-    c => c.prev && c.song && `${c.prev.t}, done. No time to breathe... here comes ${c.song.t}!`
+    c => c.prev && c.song && `${c.prev.t}, done. No time to breathe... here comes ${c.song.t}!`,
+    c => c.prev?.a && c.song?.a && !sameArtist(c.prev.a, c.song.a) && `From ${c.prev.a} to ${c.song.a}... that's how we do it. Here's ${c.song.t}.`,
+    c => c.prev && c.song && `${c.prev.t} is done, but we're just getting started... ${c.song.t}, coming in right now.`,
+    c => c.prev && c.song && `Two great songs back to back... we just played ${c.prev.t}, and now it's ${c.song.t}.`,
+    c => c.prev && c.song?.a && `That was ${c.prev.t}... now from ${c.song.a}, here's ${c.song.t}.`
   ],
   request: [
     c => c.song && c.song.name && `This one goes out to ${c.song.name}... ${c.song.t}!`,
@@ -333,7 +395,21 @@ const EN: Record<LineKind, Tpl[]> = {
     c => c.song && c.song.name && `Shout-out to ${c.song.name} for this one... ${c.song.t}!`,
     c => c.song && c.song.name && `You asked, we play. ${c.song.name}, this is ${c.song.t}.`,
     c => c.song && `Next, a pick from ${enN(c.song.name)}... ${c.song.t}${by(c.song)}.`,
-    c => c.song && `Straight from the request line... ${c.song.t}, for ${enN(c.song.name)}.`
+    c => c.song && `Straight from the request line... ${c.song.t}, for ${enN(c.song.name)}.`,
+    c => c.song && `We've got a request here... ${enN(c.song.name)} wants to hear ${c.song.t}. Coming right up.`,
+    c => c.song?.name && `${c.song.name}, great choice. Here's ${c.song.t}.`,
+    c => c.song && `The request line is open, and ${enN(c.song.name)} just called in... this is ${c.song.t}.`,
+    c => c.song?.name && `This one's for ${c.song.name}, and for everyone listening... ${c.song.t}.`,
+    c => c.song?.name && `${c.song.name} has good taste... here's ${c.song.t}.`,
+    c => c.song?.name && `Somebody asked for this, and that somebody is ${c.song.name}... ${c.song.t}!`,
+    c => c.song?.name && c.song.a && `${c.song.name} asked for some ${c.song.a}... and here it is. ${c.song.t}.`,
+    c => c.song?.a && `Request from ${enN(c.song.name)}: ${c.song.t}, from ${c.song.a}. Enjoy!`,
+    c => c.song?.a && `Big thanks to ${enN(c.song.name)} for this pick... ${c.song.a}, with ${c.song.t}.`,
+    c => c.song?.name && `Keep the requests coming, just like ${c.song.name} did... here's ${c.song.t}.`,
+    c => c.song?.name && `${c.song.name} picked this one... ${c.song.t}. Good call!`,
+    c => c.song && `Here's one from the request list... ${c.song.t}, for ${enN(c.song.name)}.`,
+    c => c.song?.name && `${c.song.name}, this one's all yours... ${c.song.t}.`,
+    c => c.song?.name && `Hey ${c.song.name}, I've got your song right here... ${c.song.t}!`
   ],
   autoplay: [
     c => c.song && `The queue's empty, but the music isn't... here's ${c.song.t}.`,
@@ -343,7 +419,21 @@ const EN: Record<LineKind, Tpl[]> = {
     c => c.song && `Keeping the vibe going... here's ${c.song.t}.`,
     c => c.song && `No requests in the line... so here's one from us. ${c.song.t}.`,
     c => c.song && `Fresh pick, same vibe... ${c.song.t}.`,
-    c => c.song && `Add your own songs any time... meanwhile, here's ${c.song.t}.`
+    c => c.song && `Add your own songs any time... meanwhile, here's ${c.song.t}.`,
+    c => c.song && `The queue's run dry, so let me pick one for you... ${c.song.t}.`,
+    c => c.song && `Nobody's asked for anything, so here's a little something from me... ${c.song.t}.`,
+    c => c.song && c.seed && `Since you liked ${c.seed.t}, I think you'll enjoy this one... ${c.song.t}.`,
+    c => c.song && c.seed && `Staying in the same mood as ${c.seed.t}... here's ${c.song.t}.`,
+    c => c.song && `Let's keep the music going... my pick for you is ${c.song.t}.`,
+    c => c.song && `Here's a song I think fits right in... ${c.song.t}.`,
+    c => c.song?.a && `Here's some ${c.song.a} for you... ${c.song.t}.`,
+    c => c.song?.a && `Autoplay is on, and it found some ${c.song.a}... this is ${c.song.t}.`,
+    c => c.song && `Got a song in mind? Add it to the queue. Until then... ${c.song.t}.`,
+    c => c.song && `Something new for you... ${c.song.t}. Hope you like it.`,
+    c => c.song && `Autoplay picked this one for you... ${c.song.t}.`,
+    c => c.song && `Still no requests? No problem... here's ${c.song.t}.`,
+    c => c.song && c.seed && `Something in the same spirit as ${c.seed.t}... ${c.song.t}.`,
+    c => c.song && `The music doesn't stop just because the queue did... ${c.song.t}.`
   ],
   greeting: [
     c => `Hey everybody, welcome to D J Dikkat${c.server ? ` on ${c.server}` : ''}! Turn it up... let's go.`,
@@ -352,7 +442,15 @@ const EN: Record<LineKind, Tpl[]> = {
     () => `Welcome in, everyone... this is D J Dikkat, and the music starts right now.`,
     c => `Good to have you here${c.server ? `, ${c.server}` : ''}! D J Dikkat, live and loud.`,
     c => `It's D J Dikkat time! Grab your headphones${c.server ? `, ${c.server}` : ''}... here we go.`,
-    () => `D J Dikkat is on the air... sit back, turn it up, and enjoy the ride.`
+    () => `D J Dikkat is on the air... sit back, turn it up, and enjoy the ride.`,
+    c => `Hello and welcome to D J Dikkat${c.server ? `, ${c.server}` : ''}! Pull up a chair, the music's about to start.`,
+    c => `Hey there${c.server ? `, ${c.server}` : ''}! You've found D J Dikkat... great music, no breaks.`,
+    () => `Welcome, welcome! This is D J Dikkat, and I'll be with you all session long.`,
+    c => `Good to see you${c.server ? `, ${c.server}` : ''}! D J Dikkat is live. Add your songs, and I'll keep them coming.`,
+    () => `D J Dikkat here... the speakers are warm, the playlist is ready. Let's go!`,
+    c => c.server && `Hey, ${c.server}! D J Dikkat is on the air... let's make some noise.`,
+    () => `And we're live! This is D J Dikkat. Sit back and enjoy the music.`,
+    () => `Welcome to the show! I'm D J Dikkat, and you're in for a good one.`
   ],
   milestone: [
     c => `That's song number ${c.count}! Thanks for keeping D J Dikkat busy.`,
@@ -360,9 +458,15 @@ const EN: Record<LineKind, Tpl[]> = {
     c => `Look at that... ${c.count} songs on the air! Keep those requests coming.`,
     c => `Song number ${c.count}! You've got great taste, everyone.`,
     c => `We just hit ${c.count} songs. Stay with us, there's more to come.`,
-    c => `${c.count} songs in... and the party's still going!`
+    c => `${c.count} songs in... and the party's still going!`,
+    c => `${c.count} songs played already! You're all great listeners.`,
+    c => `That's ${c.count} songs on D J Dikkat this session... thanks for sticking around.`,
+    c => `Song number ${c.count}, and we're still going strong!`,
+    c => `${c.count} songs! If you're still here, you're a real one.`,
+    c => `We just passed ${c.count} songs... let's see how far we can go.`,
+    c => `Nice, that's ${c.count}! Thanks for the requests, everyone.`
   ],
-  trivia: [],   // built by enTrivia
+  trivia: [],   // built by enTrivia / enFacts
   jingle_tag: [
     () => `You're locked in to D J Dikkat.`,
     () => `This is D J Dikkat... don't touch that dial.`,
@@ -370,21 +474,86 @@ const EN: Record<LineKind, Tpl[]> = {
     () => `Stay tuned... D J Dikkat.`,
     () => `D J Dikkat... on the air, all the time.`,
     () => `Turn it up... you're listening to D J Dikkat.`,
-    () => `The music never stops... D J Dikkat.`
+    () => `The music never stops... D J Dikkat.`,
+    () => `D J Dikkat... great music, every day.`,
+    () => `You're listening to D J Dikkat. Good to have you.`,
+    () => `D J Dikkat... the radio in your Discord.`,
+    () => `More music, less talk... D J Dikkat.`,
+    () => `Stay right here... this is D J Dikkat.`,
+    () => `D J Dikkat... where the music never stops.`
+  ],
+  same_artist: [
+    c => c.song?.a && `Two in a row from ${c.song.a}! Here's ${c.song.t}.`,
+    c => c.song?.a && `We're staying with ${c.song.a}... this is ${c.song.t}.`,
+    c => c.song?.a && `More ${c.song.a} coming up... ${c.song.t}.`,
+    c => c.song?.a && `Can't get enough of ${c.song.a}? Me neither. Here's ${c.song.t}.`,
+    c => c.song?.a && `Another one from ${c.song.a}... ${c.song.t}.`,
+    c => c.song?.a && `${c.song.a} again, and why not... ${c.song.t}.`,
+    c => c.song?.a && `Back to back ${c.song.a}! Now it's ${c.song.t}.`,
+    c => c.song?.a && c.prev && `That was ${c.prev.t}, and we're sticking with ${c.song.a}... here's ${c.song.t}.`,
+    c => c.song?.a && `Still with ${c.song.a}... here's ${c.song.t}.`,
+    c => c.song?.a && c.prev && `Double ${c.song.a}! After ${c.prev.t}, here's ${c.song.t}.`
+  ],
+  long_song: [
+    c => c.song && `This one's a long one... ${c.song.t}. Grab a drink and enjoy.`,
+    c => c.song?.min != null && `Settle in, ${c.song.t} runs over ${c.song.min} minutes.`,
+    c => c.song?.min != null && `Get comfortable... ${c.song.t} is a long ride, ${c.song.min} minutes of it.`,
+    c => c.song && `Here's ${c.song.t}. It's a long one, so sit back and enjoy.`,
+    c => c.song?.min != null && `Long song alert! ${c.song.t}, over ${c.song.min} minutes. Enjoy every one of them.`,
+    c => c.song?.min != null && `No need to skip... ${c.song.t} takes its time. ${c.song.min} minutes, here we go.`,
+    c => c.song?.min != null && `Grab a snack, this one goes for ${c.song.min} minutes... ${c.song.t}.`,
+    c => c.song && `A long one for you... ${c.song.t}${by(c.song)}.`,
+    c => c.song?.min != null && `Take a deep breath... ${c.song.t} is coming, and it's ${c.song.min} minutes long.`,
+    c => c.song?.min != null && `${c.song.t}... over ${c.song.min} minutes of music. Let's go.`
   ]
 };
+
+// About the song that just ended; an "after" line puts a "next" line behind one of these.
+const EN_OUT: Tpl[] = [
+  c => c.prev && `That was ${c.prev.t}.`,
+  c => c.prev && `You just heard ${c.prev.t}.`,
+  c => c.prev && `${c.prev.t}... what a song.`,
+  c => c.prev && `That was ${c.prev.t}... great track.`,
+  c => c.prev && `Beautiful. That was ${c.prev.t}.`,
+  c => c.prev && `That one never gets old... ${c.prev.t}.`,
+  c => c.prev && `Love that one. ${c.prev.t}, everybody.`,
+  c => c.prev && `${c.prev.t}, done and dusted.`,
+  c => c.prev && `Hope you enjoyed ${c.prev.t}.`,
+  c => c.prev && `Hope that one put you in a good mood... that was ${c.prev.t}.`,
+  c => c.prev && `And that was ${c.prev.t}.`,
+  c => c.prev && `What a tune... ${c.prev.t}.`,
+  c => c.prev && `Nice. That was ${c.prev.t}.`,
+  c => c.prev && `There it is... ${c.prev.t}.`,
+  c => c.prev && `That was ${c.prev.t}, and you're still with us... good.`,
+  c => c.prev && `So good. ${c.prev.t}, right there.`,
+  c => c.prev?.a && `That was ${c.prev.t}, from ${c.prev.a}.`,
+  c => c.prev?.a && `${c.prev.a} with ${c.prev.t}... what a classic.`,
+  c => c.prev?.a && `We just heard ${c.prev.a}, with ${c.prev.t}.`,
+  c => c.prev?.a && `That was ${c.prev.a}... ${c.prev.t}.`,
+  c => c.prev?.a && `Big thanks to ${c.prev.a} for that one... ${c.prev.t}.`,
+  c => c.prev?.a && `${c.prev.t}, by ${c.prev.a}. Love it.`,
+  c => c.prev && c.prev.name !== undefined && `That was ${c.prev.t}, ${enN(c.prev.name)}'s pick.`,
+  c => c.prev?.name && `Thanks to ${c.prev.name} for that one... ${c.prev.t}.`
+];
 
 // Short tails that hand over to the song after a greeting / milestone line.
 const EN_TAIL: Record<'greeting' | 'milestone', Tpl[]> = {
   greeting: [
     c => c.song && `First up... ${c.song.t}.`,
     c => c.song && `Kicking things off... ${c.song.t}.`,
-    c => c.song && `And we start with ${c.song.t}.`
+    c => c.song && `And we start with ${c.song.t}.`,
+    c => c.song && `Let's start things off with ${c.song.t}.`,
+    c => c.song && `Our first song... ${c.song.t}.`,
+    c => c.song?.a && `Opening the show with ${c.song.a}... ${c.song.t}.`,
+    c => c.song?.a && `And the first song is ${c.song.t}, from ${c.song.a}.`
   ],
   milestone: [
     c => c.song && `Here's ${c.song.t}.`,
     c => c.song && `Coming in right now: ${c.song.t}.`,
-    c => c.song && `And now... ${c.song.t}.`
+    c => c.song && `And now... ${c.song.t}.`,
+    c => c.song && `Let's keep going with ${c.song.t}.`,
+    c => c.song && `Next up... ${c.song.t}.`,
+    c => c.song && `Here comes ${c.song.t}${by(c.song)}.`
   ]
 };
 
@@ -396,6 +565,15 @@ const GREET_TR = (hour: number | null) => {
   return 'Gece kuşlarına selam';
 };
 
+// Written in Turkish, not translated. Names and titles mostly sit where they
+// need no ending: "X imzalı", "X ile", "X için", "X şarkısını" (the ending
+// goes on "şarkı", never on the name), "X idi". The few lines with an ending
+// on a name go through tT / tA / tN, which skip the line when unsure.
+const isNight = (h: number | null) => h !== null && (h >= 23 || h < 5);
+const isMorning = (h: number | null) => h !== null && h >= 5 && h < 11;
+const isDay = (h: number | null) => h !== null && h >= 11 && h < 18;
+const isEvening = (h: number | null) => h !== null && h >= 18 && h < 23;
+
 const TR: Record<LineKind, Tpl[]> = {
   next: [
     c => c.song && `Şimdi sırada... ${c.song.t} var. Sesi açın!`,
@@ -406,8 +584,41 @@ const TR: Record<LineKind, Tpl[]> = {
     c => c.song && `Durmak yok, devam ediyoruz... karşınızda ${c.song.t}!`,
     c => c.song && `Sesi biraz açın... çünkü sırada ${c.song.t} var!`,
     c => c.song && `Dicey Dikkat'te sıradaki şarkı... ${c.song.t}.`,
-    c => c.song?.a && `Sırada ${c.song.a} var... ${c.song.t}. Eşlik edin!`
+    c => c.song?.a && `Sırada ${c.song.a} var... ${c.song.t}. Eşlik edin!`,
+    c => c.song && `Sıradaki şarkı geliyor... ${c.song.t}.`,
+    c => c.song && `Hiç ara vermeden devam... ${c.song.t}!`,
+    c => c.song && `Sesi biraz yükseltin, çünkü şimdi ${c.song.t} çalıyor.`,
+    c => c.song && `Kulaklar bizde... ${c.song.t} başlıyor!`,
+    c => c.song && `Hadi bakalım, sıra ${c.song.t} şarkısında.`,
+    c => c.song && `Şimdi biraz ${c.song.t} dinleyelim.`,
+    c => c.song && `Yerinizden kalkmayın... ${c.song.t} geliyor.`,
+    c => c.song && `Ve müzik devam ediyor... ${c.song.t}.`,
+    c => c.song && `Dicey Dikkat'te şimdi ${c.song.t} çalıyor.`,
+    c => c.song && `Bizden ayrılmayın... sırada ${c.song.t} var.`,
+    c => c.song && `Sözü fazla uzatmıyorum... ${c.song.t}!`,
+    c => c.song && `Şimdi çok güzel bir parça geliyor... ${c.song.t}.`,
+    c => c.song && `Keyfiniz yerinde olsun... ${c.song.t} başlıyor.`,
+    c => c.song && `İşte geliyor... ${c.song.t}!`,
+    c => c.song && `Hazır mısınız? ${c.song.t} geliyor!`,
+    c => c.song && `Bir sonraki durağımız... ${c.song.t}.`,
+    c => c.song && `Yayın kaldığı yerden devam ediyor... şimdi ${c.song.t}.`,
+    c => c.song && `Güzel bir şarkıyla devam edelim... ${c.song.t}.`,
+    c => c.song && `Listede sıradaki parça... ${c.song.t}.`,
+    c => c.song && `Biraz daha müzik, biraz daha keyif... ${c.song.t}.`,
+    c => c.song && `Hemen başlıyoruz... ${c.song.t}.`,
+    c => c.song?.a && `Şimdi ${c.song.a} imzalı ${c.song.t} geliyor!`,
+    c => c.song?.a && `${c.song.a} yorumuyla... ${c.song.t}.`,
+    c => c.song?.a && `Sırada ${c.song.a} var... hem de ${c.song.t} ile.`,
+    c => c.song?.a && `Biraz ${c.song.a} dinleyelim mi? İşte ${c.song.t}.`,
+    c => c.song?.a && `${c.song.a} hayranları buraya! Şimdi ${c.song.t}.`,
+    c => c.song?.a && `Şimdi sahne ${c.song.a} için... ${c.song.t}!`,
+    c => c.song?.a && `Karşınızda ${c.song.a}... ${c.song.t}.`,
+    c => c.song?.a && `${c.song.a} ile devam ediyoruz... ${c.song.t}.`,
+    c => c.song?.a && `Kaçırmayın, ${c.song.a} imzalı ${c.song.t} başlıyor.`,
+    c => { const a = tA(c.song, 'gen'); return a && `Şimdi ${a} güzel şarkılarından biri... ${c.song!.t}.`; },
+    c => { const a = tA(c.song, 'abl'); return a && `Sıradaki şarkı ${a} geliyor... ${c.song!.t}!`; }
   ],
+  // Whole lines. Most "after" lines are two parts: a TR_OUT sentence + a "next" line (see lineFor).
   after: [
     c => { const a = tA(c.prev, 'abl'), p = tT(c.prev, 'cop'); return a && p && c.song && `${a} ${p}... Şimdi sırada ${c.song.t} var. Sesi açın, devam ediyoruz!`; },
     c => c.prev && c.song && `Az önce dinlediğiniz parça: ${c.prev.t}. Ve şimdi... ${c.song.t}!`,
@@ -420,7 +631,11 @@ const TR: Record<LineKind, Tpl[]> = {
       const n = tN(c.prev.name, 'gen');
       return n && `${c.prev.t}, ${n} isteğiydi. Ve şimdi... ${c.song.t} geliyor!`;
     },
-    c => c.prev && c.song && `${c.prev.t} ile ısındık... şimdi sırada ${c.song.t} var. Bizden ayrılmayın!`
+    c => c.prev && c.song && `${c.prev.t} ile ısındık... şimdi sırada ${c.song.t} var. Bizden ayrılmayın!`,
+    c => c.prev && c.song && `${c.prev.t} bitti, sıra geldi ${c.song.t} şarkısına!`,
+    c => c.prev && c.song && `Bir şarkı bitti, bir şarkı başlıyor... ${c.prev.t} gitti, ${c.song.t} geldi!`,
+    c => c.prev && c.song && `${c.prev.t} çaldı, şimdi de ${c.song.t} çalıyor. Bizden ayrılmayın!`,
+    c => c.prev?.a && c.song?.a && !sameArtist(c.prev.a, c.song.a) && `${c.prev.a} ile ${c.prev.t} bitti... şimdi ${c.song.a} ile ${c.song.t} başlıyor.`
   ],
   request: [
     c => { const n = tN(c.song?.name, 'gen'); return c.song && n && `${cap(n)} isteği geliyor... ${c.song.t}!`; },
@@ -430,7 +645,19 @@ const TR: Record<LineKind, Tpl[]> = {
     c => c.song?.name && `${c.song.name}, bu şarkı senin için... ${c.song.t} geliyor!`,
     c => { const n = tN(c.song?.name, 'abl'); return c.song && n && `Bu istek ${n} geldi... ${c.song.t}, hepinize gelsin!`; },
     c => { const n = c.song?.name && trSuffix(c.song.name, 'dat'); return c.song && n && `${n} selamlar... İstediğin ${c.song.t} şimdi yayında!`; },
-    c => c.song && `İstekleriniz bizim için emir... ${c.song.t}, ${tN(c.song.name, 'nom')} istedi!`
+    c => c.song && `İstekleriniz bizim için emir... ${c.song.t}, ${tN(c.song.name, 'nom')} istedi!`,
+    c => c.song && `İstek hattımız açık! ${cap(trNom(c.song.name))} ${c.song.t} şarkısını istedi.`,
+    c => c.song?.name && `${c.song.name}, bu şarkı tam senin tarzın... ${c.song.t}!`,
+    c => c.song?.name && `${c.song.name}, isteğin geldi... ${c.song.t} şimdi yayında!`,
+    c => c.song && `${cap(trNom(c.song.name))} güzel bir seçim yapmış... ${c.song.t}.`,
+    c => c.song?.name && `${c.song.name} için çalıyoruz... ${c.song.t}!`,
+    c => c.song?.name && `Sevgili ${c.song.name}, istediğin şarkı geldi... ${c.song.t}.`,
+    c => c.song?.name && `${c.song.name}, zevkine sağlık! ${c.song.t} geliyor.`,
+    c => c.song?.name && `Teşekkürler ${c.song.name}, harika bir seçim... ${c.song.t}.`,
+    c => c.song?.a && `${cap(trNom(c.song.name))} biraz ${c.song.a} dinlemek istedi... işte ${c.song.t}!`,
+    c => { const n = tN(c.song?.name, 'gen'); return c.song?.a && n && `${cap(n)} isteği: ${c.song.a} imzalı ${c.song.t}.`; },
+    c => c.song && `İstek listesinden geliyor... ${c.song.t}. İsteyen ${tN(c.song.name, 'nom')}, çalan Dicey Dikkat!`,
+    c => c.song?.name && `${c.song.name}, sen istedin, biz çaldık... ${c.song.t}!`
   ],
   autoplay: [
     c => c.song && `Kuyruk bitti ama müzik bitmez! Sırada ${c.song.t} var.`,
@@ -440,7 +667,19 @@ const TR: Record<LineKind, Tpl[]> = {
     c => c.song && `Bu da bizden... ${c.song.t}. İsterseniz kuyruğa şarkı ekleyin, hemen çalalım!`,
     c => c.song && `Liste bitti, Dicey Dikkat devam ediyor... Şimdi ${c.song.t}!`,
     c => c.song && `Kuyrukta şarkı kalmadı ama merak etmeyin... ${c.song.t} geliyor.`,
-    c => { const s = tT(c.seed, 'dat'); return s && c.song && `${s} benzer bir şey seçtik... ${c.song.t}. Keyfini çıkarın!`; }
+    c => { const s = tT(c.seed, 'dat'); return s && c.song && `${s} benzer bir şey seçtik... ${c.song.t}. Keyfini çıkarın!`; },
+    c => c.song && `Kimse şarkı eklemedi ama sorun yok... ${c.song.t} geliyor.`,
+    c => c.song && `Kuyruk boş kalınca seçimi biz yapıyoruz... ${c.song.t}.`,
+    c => c.song && `Otomatik çalma devrede... sırada ${c.song.t} var.`,
+    c => c.song && c.seed && `${c.seed.t} havasından çıkmayalım... ${c.song.t}.`,
+    c => c.song && c.seed && `${c.seed.t} çaldıktan sonra bunu da seveceğinizi düşündük... ${c.song.t}.`,
+    c => c.song && `Aklınızda bir şarkı varsa kuyruğa ekleyin... o zamana kadar ${c.song.t}.`,
+    c => c.song && `Müzik susmasın diye bizden bir seçim... ${c.song.t}.`,
+    c => c.song && `Benzer bir şarkı bulduk... ${c.song.t}. Umarım beğenirsiniz.`,
+    c => c.song?.a && `Bizden size biraz ${c.song.a}... ${c.song.t}.`,
+    c => c.song?.a && `Otomatik çalma bu sefer ${c.song.a} imzalı bir şarkı buldu... ${c.song.t}.`,
+    c => c.song && `Sessizlik olmaz, müzik devam! ${c.song.t}.`,
+    c => c.song && `Sıra boş ama Dicey Dikkat boş durmaz... ${c.song.t}.`
   ],
   greeting: [
     c => `${GREET_TR(c.hour)}${c.server ? `, ${c.server}` : ''}! Dicey Dikkat yayında... Sesi açın, başlıyoruz!`,
@@ -449,8 +688,18 @@ const TR: Record<LineKind, Tpl[]> = {
     c => `${GREET_TR(c.hour)}! Müzik bizden, keyif sizden... Dicey Dikkat yayında.`,
     c => c.server && `${c.server} sunucusundaki herkese selam! ${GREET_TR(c.hour)}, Dicey Dikkat başlıyor.`,
     c => `${GREET_TR(c.hour)}! Dicey Dikkat ile müzik dolu bir yayına hazır mısınız?`,
-    c => c.hour !== null && (c.hour >= 23 || c.hour < 5) && `Gece kuşları, buradayız! Dicey Dikkat bu saatte de yayında.`,
-    c => c.hour !== null && c.hour >= 5 && c.hour < 11 && `Günaydın! Kahveler hazırsa... Dicey Dikkat ile güne başlıyoruz.`
+    c => isNight(c.hour) && `Gece kuşları, buradayız! Dicey Dikkat bu saatte de yayında.`,
+    c => isMorning(c.hour) && `Günaydın! Kahveler hazırsa... Dicey Dikkat ile güne başlıyoruz.`,
+    c => `${GREET_TR(c.hour)}! Ben Dicey Dikkat, bugün müziğiniz benden.`,
+    c => `${GREET_TR(c.hour)}${c.server ? `, ${c.server}` : ''}! Hoş geldiniz, yayınımız başlıyor.`,
+    () => `Selam millet! Dicey Dikkat yayında, kulaklar hazır mı?`,
+    c => `${GREET_TR(c.hour)}! Şarkıları siz ekleyin, gerisini bana bırakın... Dicey Dikkat yayında.`,
+    () => `Hoş geldiniz! Arkanıza yaslanın, müziği açıyorum.`,
+    c => c.server && `${c.server} ailesine selamlar! Dicey Dikkat yayında.`,
+    c => isEvening(c.hour) && `İyi akşamlar! Akşamın keyfi Dicey Dikkat ile çıkar.`,
+    c => isDay(c.hour) && `İyi günler! Günün ortasında biraz müzik iyi gelir... Dicey Dikkat yayında.`,
+    c => isNight(c.hour) && `Uykusuzlar kulübüne hoş geldiniz! Dicey Dikkat gece de yayında.`,
+    c => isMorning(c.hour) && `Günaydın! Güne güzel bir şarkıyla başlamaya ne dersiniz?`
   ],
   milestone: [
     c => `Tam ${trNumber(c.count)} şarkı oldu! Siz istedikçe biz çalıyoruz.`,
@@ -458,9 +707,15 @@ const TR: Record<LineKind, Tpl[]> = {
     c => `${cap(trOrdinal(c.count))} şarkıya geldik... Bizden ayrılmayın!`,
     c => `Saydık, tam ${trNumber(c.count)} şarkı! Dicey Dikkat'te kalın.`,
     c => `Bu yayının ${trOrdinal(c.count)} şarkısı... Sesi açın!`,
-    c => `${cap(trNumber(c.count))} şarkı ve hâlâ buradayız! Devam ediyoruz.`
+    c => `${cap(trNumber(c.count))} şarkı ve hâlâ buradayız! Devam ediyoruz.`,
+    c => `${cap(trNumber(c.count))} şarkı oldu bile! Zaman nasıl da geçiyor.`,
+    c => `Tam ${trNumber(c.count)} şarkı çaldık... siz istedikçe devam!`,
+    c => `Bu yayında ${trNumber(c.count)} şarkıyı geride bıraktık. Teşekkürler!`,
+    c => `${cap(trNumber(c.count))} şarkı! Hâlâ buradaysanız, en sadık dinleyicimiz sizsiniz.`,
+    c => `${cap(trNumber(c.count))} şarkı ve saymaya devam ediyoruz!`,
+    c => `${cap(trOrdinal(c.count))} şarkıya ulaştık! İstekleriniz için teşekkürler.`
   ],
-  trivia: [],   // built by trTrivia
+  trivia: [],   // built by trTrivia / trFacts
   jingle_tag: [
     () => `Dicey Dikkat'te kalın.`,
     () => `Burası Dicey Dikkat... Frekansı bozmayın!`,
@@ -468,20 +723,84 @@ const TR: Record<LineKind, Tpl[]> = {
     () => `Sesi açın... Dicey Dikkat yayında!`,
     () => `Dicey Dikkat... İstek sizden, müzik bizden.`,
     () => `Ayrılmayın, Dicey Dikkat'tesiniz.`,
-    () => `Dicey Dikkat... Müzik hiç durmasın.`
+    () => `Dicey Dikkat... Müzik hiç durmasın.`,
+    () => `Dicey Dikkat... Discord'un radyosu.`,
+    () => `Burası Dicey Dikkat, iyi ki buradasınız.`,
+    () => `Dicey Dikkat... Her gün güzel müzik.`,
+    () => `Az laf, çok müzik... Dicey Dikkat.`,
+    () => `Dicey Dikkat dinliyorsunuz.`,
+    () => `Dicey Dikkat... Müzik burada hiç bitmez.`
+  ],
+  same_artist: [
+    c => c.song?.a && `${c.song.a} ile devam! Arka arkaya ikinci şarkı... ${c.song.t}.`,
+    c => c.song?.a && `Bir şarkı daha ${c.song.a} imzalı... ${c.song.t}.`,
+    c => c.song?.a && `${c.song.a} bizi bırakmıyor... şimdi ${c.song.t}.`,
+    c => { const a = tA(c.song, 'dat'); return a && `${a} doyamadık, değil mi? Şimdi ${c.song!.t}.`; },
+    c => c.song?.a && `Yine ${c.song.a}! Bu sefer ${c.song.t}.`,
+    c => c.song?.a && `${c.song.a} rüzgârı esmeye devam ediyor... ${c.song.t}.`,
+    c => c.song?.a && `Aynı sanatçıyla devam ediyoruz... ${c.song.a}, ${c.song.t}.`,
+    c => c.song?.a && c.prev && `${c.prev.t} bitti ama ${c.song.a} bitmedi... şimdi ${c.song.t}.`,
+    c => c.song?.a && `Arka arkaya ${c.song.a}! Sırada ${c.song.t} var.`,
+    c => c.song?.a && `${c.song.a} sevenler bugün şanslı... şimdi ${c.song.t}.`
+  ],
+  long_song: [
+    c => c.song && `Bu şarkı biraz uzun... ${c.song.t}. Çayınızı alın, keyfinize bakın.`,
+    c => c.song?.min != null && `${c.song.t} ${trNumber(c.song.min)} dakikadan uzun sürüyor... arkanıza yaslanın.`,
+    c => c.song?.min != null && `Uzun bir yolculuğa hazır olun... ${c.song.t}, ${trNumber(c.song.min)} dakikayı aşan bir şarkı.`,
+    c => c.song && `Acele yok, bu şarkı zamanını alıyor... ${c.song.t}.`,
+    c => c.song && `Kahvenizi tazeleyin, ${c.song.t} uzun bir parça.`,
+    c => c.song && `Sakın geçmeyin, sonuna kadar dinlemeye değer... ${c.song.t}.`,
+    c => c.song && `Uzun soluklu bir parça geliyor... ${c.song.t}. Keyfini çıkarın.`,
+    c => c.song?.min != null && `Şimdi uzun bir şarkı... ${c.song.t}, ${trNumber(c.song.min)} dakikadan fazla. İyi dinlemeler!`,
+    c => c.song && `Rahatça yerleşin, ${c.song.t} kısa sürmeyecek.`,
+    c => c.song?.a && `${c.song.a} imzalı uzun bir parça... ${c.song.t}. Arkanıza yaslanın.`
   ]
 };
+
+// About the song that just ended; an "after" line puts a "next" line behind one of these.
+const TR_OUT: Tpl[] = [
+  c => c.prev && `Az önce ${c.prev.t} çaldı.`,
+  c => c.prev && `${c.prev.t} bitti.`,
+  c => c.prev && `${c.prev.t}... ne şarkı ama!`,
+  c => c.prev && `Dinlediğiniz şarkı ${c.prev.t} idi.`,
+  c => c.prev && `Ne güzeldi... ${c.prev.t}.`,
+  c => c.prev && `Ah, ${c.prev.t}... her dinleyişte ayrı güzel.`,
+  c => c.prev && `Harikaydı! Az önce ${c.prev.t} çaldı.`,
+  c => c.prev && `${c.prev.t} sona erdi, ama yayın devam ediyor.`,
+  c => c.prev && `Kulaklarımızın pası silindi... ${c.prev.t} çaldı.`,
+  c => c.prev && `${c.prev.t} bitti ama tadı damağımızda kaldı.`,
+  c => c.prev && `Güzel bir parçaydı... ${c.prev.t}.`,
+  c => c.prev && `${c.prev.t} çaldı, umarım siz de keyif aldınız.`,
+  c => c.prev && `${c.prev.t} ile keyfimiz yerine geldi.`,
+  c => c.prev && `Az önce çalan şarkı ${c.prev.t} idi.`,
+  c => c.prev && `Evet, ${c.prev.t} böyleydi.`,
+  c => c.prev && `Bu güzel şarkı ${c.prev.t} idi.`,
+  c => c.prev?.a && `Az önce ${c.prev.a} imzalı ${c.prev.t} çaldı.`,
+  c => c.prev?.a && `${c.prev.a} yorumuyla ${c.prev.t} dinlediniz.`,
+  c => c.prev?.a && `${c.prev.a} ve ${c.prev.t}... ne güzeldi.`,
+  c => c.prev?.a && `${c.prev.a} hep iyi gelir... az önce ${c.prev.t} çaldı.`,
+  c => { const a = tA(c.prev, 'abl'), p = tT(c.prev, 'cop'); return a && p && `${a} ${p}.`; },
+  c => { const p = tT(c.prev, 'acc'); return p && `${p} dinlediniz.`; },
+  c => { if (!c.prev || c.prev.name === undefined) return null; const n = tN(c.prev.name, 'gen'); return n && `${c.prev.t}, ${n} isteğiydi.`; },
+  c => { const n = c.prev?.name && trSuffix(c.prev.name, 'dat'); return n && `Bu güzel istek için ${n} teşekkürler... ${c.prev!.t} çaldı.`; }
+];
 
 const TR_TAIL: Record<'greeting' | 'milestone', Tpl[]> = {
   greeting: [
     c => c.song && `İlk şarkımız... ${c.song.t}!`,
     c => c.song && `Açılışı ${c.song.t} ile yapıyoruz!`,
-    c => c.song && `İlk parça geliyor... ${c.song.t}.`
+    c => c.song && `İlk parça geliyor... ${c.song.t}.`,
+    c => c.song && `İlk şarkı şimdi başlıyor... ${c.song.t}.`,
+    c => c.song && `Hemen ilk şarkıyla başlayalım... ${c.song.t}!`,
+    c => c.song?.a && `Açılış ${c.song.a} imzalı ${c.song.t} ile!`
   ],
   milestone: [
     c => c.song && `Şimdi sırada... ${c.song.t}.`,
     c => c.song && `Ve şimdi... ${c.song.t}!`,
-    c => c.song && `Sırada ${c.song.t} var.`
+    c => c.song && `Sırada ${c.song.t} var.`,
+    c => c.song && `Devam ediyoruz... ${c.song.t}.`,
+    c => c.song && `Sıradaki şarkı ${c.song.t}.`,
+    c => c.song && `Şimdi ${c.song.t} geliyor.`
   ]
 };
 
@@ -589,6 +908,100 @@ function enTrivia(c: Ctx): Tpl[] {
   }
 }
 
+// "the eighties": said as words; before the fifties a decade isn't said at all.
+const DECADE_EN: Record<number, string> = {
+  1950: 'the fifties', 1960: 'the sixties', 1970: 'the seventies', 1980: 'the eighties', 1990: 'the nineties',
+  2000: 'the two thousands', 2010: 'the twenty-tens', 2020: 'the twenty-twenties'
+};
+
+/**
+ * English trivia in two parts: a fact sentence or two about "this one"
+ * (no title in it) + an EN_HANDOVER that names the song. With the whole
+ * lines of enTrivia that gives many more ways to say the same fact.
+ */
+function enFacts(c: Ctx): Tpl[] {
+  if (!c.fact) return [];
+  const { T, A, year, get } = factParts(c, 'en');
+  if (!T) return [];
+  const ago = year ? c.year - Number(year) : 0;
+  const old = ago >= 5;   // "that's 2 years ago" isn't a fun fact
+  const decade = year ? DECADE_EN[Math.floor(Number(year) / 10) * 10] : undefined;
+  switch (c.fact.kind) {
+    case 'released': return !year ? [] : [
+      () => `Did you know? This one came out in ${year}.`,
+      () => `Let's go back to ${year}. This song came out that year, and it still sounds great today.`,
+      () => old && `This one came out in ${year}... that's ${ago} years ago now. Time flies when the music's this good.`,
+      () => decade && `A little bit of ${decade} for you... this one is from ${year}.`,
+      () => old && `Fun fact: this song came out in ${year}. That's ${ago} years of people turning it up!`,
+      () => `Here's one from ${year}, and it hasn't aged a day.`,
+      () => decade && `Let's take a trip back to ${decade}. This song first came out in ${year}.`
+    ];
+    case 'album': { const album = get('album'); return !album ? [] : [
+      () => `This one is from the album ${album}${year ? `, released in ${year}` : ''}.`,
+      () => `Did you know? This song is a track on ${album}. If you like it, the whole album is worth a listen.`,
+      () => A && `This one comes from ${A}'s album ${album}.`,
+      () => year && `${album} came out in ${year}, and this is one of its songs.`,
+      () => year && old && `The album ${album} is ${ago} years old now, and this song is on it.`,
+      () => `Quick one for the record collectors... this song is on the album ${album}.`
+    ]; }
+    case 'soundtrack': {
+      const work = get('work'), kind = c.fact.data.medium ?? '', medium = MEDIUM_EN[kind];
+      return !work ? [] : [
+        () => kind === 'game' && `Gamers, this one's for you. It comes from the video game ${work}.`,
+        () => kind === 'game' && `If you've played ${work}, you'll know this one.`,
+        () => medium && kind !== 'game' && `If you've seen ${work}, you'll know this one.`,
+        () => kind === 'film' && `Movie time! This one is from the ${year ? `${year} ` : ''}film ${work}.`,
+        () => `Straight from the ${work} soundtrack... some of you already know this one.`,
+        () => medium && `A bit of ${medium} music for you... this one is from ${work}.`
+      ];
+    }
+    case 'composer': {
+      const composer = get('composer');
+      if (!composer) return [];
+      return c.fact.data.artist ? [
+        () => `${composer} didn't just sing this one... ${composer} wrote it too.`,
+        () => `Fun fact: this song was written by the artist, ${composer}.`
+      ] : [
+        () => `A bit of background: this song was written by ${composer}.`,
+        () => A && !sameArtist(A, composer) && `${composer} wrote this one, and ${A} sings it.`,
+        () => `The person behind this one? ${composer}, who wrote it.`
+      ];
+    }
+    case 'origin': {
+      const nat = get('nationality'), role = ROLE_EN[c.fact.data.role ?? ''];
+      return !A || !nat || !role ? [] : [
+        () => `Let's go global... ${A} is ${article(nat)} ${nat} ${role}.`,
+        () => `Did you know? ${A} is ${article(nat)} ${nat} ${role}.`,
+        () => `Quick fact: ${A} is ${article(nat)} ${nat} ${role}.`
+      ];
+    }
+    case 'born': return !A || !year ? [] : [
+      () => `${A} was born in ${year}.`,
+      () => `Born in ${year}... ${A}!`,
+      () => `Quick fact about ${A}: born in ${year}.`
+    ];
+    case 'genre': { const genre = get('genre'); return !genre ? [] : [
+      () => `Time for some ${genre}.`,
+      () => `If you like ${genre}, this one's for you.`,
+      () => `A little ${genre} to keep things fresh.`,
+      () => A && `${A}, straight from the ${genre} scene.`
+    ]; }
+    default: return [];
+  }
+}
+
+// Names the song after an enFacts sentence.
+const EN_HANDOVER: Tpl[] = [
+  c => c.song && `Here's ${c.song.t}.`,
+  c => c.song && `Here it is... ${c.song.t}.`,
+  c => c.song && `This is ${c.song.t}.`,
+  c => c.song && `Enjoy... ${c.song.t}.`,
+  c => c.song && `Let's hear it... ${c.song.t}.`,
+  c => c.song && `Turn it up for ${c.song.t}.`,
+  c => c.song && `Coming in right now... ${c.song.t}.`,
+  c => c.song && `Here comes ${c.song.t}.`
+];
+
 function trTrivia(c: Ctx): Tpl[] {
   if (!c.fact) return [];
   const { T, A, year: yr, get } = factParts(c, 'tr');
@@ -648,6 +1061,106 @@ function trTrivia(c: Ctx): Tpl[] {
   }
 }
 
+// "seksenler": decades as Turkish say them; before the fifties none.
+const DECADE_TR: Record<number, string> = {
+  1950: 'elliler', 1960: 'altmışlar', 1970: 'yetmişler', 1980: 'seksenler', 1990: 'doksanlar',
+  2000: 'iki binler', 2010: 'iki bin onlar', 2020: 'iki bin yirmiler'
+};
+// "<work> oyununu oynadıysanız / filmini izlediyseniz": the ending sits on the common noun.
+const MEDIUM_TR_ACC: Record<string, string> = { game: 'oyununu', film: 'filmini', series: 'dizisini', anime: 'animesini', musical: 'müzikalini' };
+
+/**
+ * Turkish trivia in two parts, like enFacts: a sentence about "bu şarkı"
+ * (no title in it, so no ending on a foreign title) + a TR_HANDOVER that
+ * names the song. Years and counts in words.
+ */
+function trFacts(c: Ctx): Tpl[] {
+  if (!c.fact) return [];
+  const { T, A, year: yr, get } = factParts(c, 'tr');
+  if (!T) return [];
+  const year = yr ? trNumber(Number(yr)) : undefined;
+  const agoN = yr ? c.year - Number(yr) : 0;
+  const ago = agoN >= 5 ? trNumber(agoN) : undefined;   // "iki yıl önce" isn't a fun fact
+  const decade = yr ? DECADE_TR[Math.floor(Number(yr) / 10) * 10] : undefined;
+  switch (c.fact.kind) {
+    case 'released': return !year ? [] : [
+      () => `Biliyor muydunuz? Bu şarkı ${year} yılında çıktı.`,
+      () => ago && `Bu şarkı ${year} yılında çıkmış... üzerinden ${ago} yıl geçmiş!`,
+      () => decade && `Biraz ${decade} havası... bu şarkı ${year} yılından.`,
+      () => `Zamanda küçük bir yolculuk yapalım... ${year} yılına gidiyoruz.`,
+      () => `${cap(year)} yılından geliyor ama hâlâ ilk günkü gibi taze.`,
+      () => ago && `${cap(ago)} yıllık bir şarkı bu... ama hiç eskimemiş.`,
+      () => decade && `${cap(decade)} sevenler buraya! Bu şarkı ${year} yılında çıktı.`
+    ];
+    case 'album': { const album = get('album'); return !album ? [] : [
+      () => `Bu şarkı ${album} albümünde yer alıyor.`,
+      () => `${album} albümünden bir parça... albümün tamamı da dinlemeye değer.`,
+      () => year && `${album} albümü ${year} yılında çıktı, bu şarkı da o albümden.`,
+      () => A && `${A} imzalı ${album} albümünden geliyor.`,
+      () => `Plak koleksiyoncularına küçük bir not: bu şarkı ${album} albümünde.`,
+      () => ago && `${album} albümü ${ago} yaşında, bu şarkı da o albümden.`
+    ]; }
+    case 'soundtrack': {
+      const work = get('work'), kind = c.fact.data.medium ?? '', medium = MEDIUM_TR[kind], acc = MEDIUM_TR_ACC[kind];
+      return !work || !medium ? [] : [
+        () => kind === 'game' && `Oyuncular, bu sizin için! Bu parça ${work} oyunundan.`,
+        () => kind === 'game' && `${work} oyununu oynadıysanız bu müziği hemen tanırsınız.`,
+        () => kind !== 'game' && acc && `${work} ${acc} izlediyseniz bu müziği tanırsınız.`,
+        () => `Bu parça ${work} ${medium[1]}... bazılarınız hemen tanıyacak.`,
+        () => kind === 'film' && year && `Sinema zamanı! Bu şarkı ${year} yapımı ${work} filminden.`,
+        () => `Biraz da ${work} müziği... bu şarkı oradan geliyor.`
+      ];
+    }
+    case 'composer': {
+      const composer = get('composer');
+      if (!composer) return [];
+      return c.fact.data.artist ? [
+        () => `Bu şarkıyı ${composer} hem yazdı hem söyledi.`,
+        () => `Küçük bir bilgi: şarkının bestesi de ${composer} imzalı.`
+      ] : [
+        () => `Şarkının bestesi ${composer} imzalı.`,
+        () => `Perde arkasında ${composer} var... bu şarkıyı o besteledi.`,
+        () => A && !sameArtist(A, composer) && `Bestesi ${composer}, yorumu ${A}.`
+      ];
+    }
+    case 'origin': {
+      const nat = get('nationality'), role = ROLE_TR[c.fact.data.role ?? ''];
+      return !A || !nat || !role ? [] : [
+        () => `Biliyor muydunuz? ${A}, ${nat} bir ${role}.`,
+        () => `Dünyayı geziyoruz... ${A}, ${nat} bir ${role}.`,
+        () => `Kısa bir bilgi: ${A} ${nat} bir ${role}.`
+      ];
+    }
+    case 'born': return !A || !year ? [] : [
+      () => `${A}, ${year} doğumlu.`,
+      () => `Küçük bir bilgi: ${A} ${year} yılında doğdu.`,
+      () => `${cap(year)} doğumlu bir sanatçı... ${A}.`
+    ];
+    case 'genre': {
+      const genre = GENRE_TR[(c.fact.data.genre ?? '').trim().toLowerCase()];
+      return !genre ? [] : [
+        () => `Biraz ${genre} zamanı.`,
+        () => `${cap(genre, 'tr')} sevenler, bu şarkı sizin için.`,
+        () => `Ortamı biraz ${genre} ile değiştirelim.`,
+        () => A && `${A}, ${genre} dünyasından.`
+      ];
+    }
+    default: return [];
+  }
+}
+
+// Names the song after a trFacts sentence.
+const TR_HANDOVER: Tpl[] = [
+  c => c.song && `İşte ${c.song.t}.`,
+  c => c.song && `Karşınızda ${c.song.t}!`,
+  c => c.song && `Şimdi ${c.song.t}.`,
+  c => c.song && `Buyurun, ${c.song.t}.`,
+  c => c.song && `Sesi açın... ${c.song.t}!`,
+  c => c.song && `Keyifli dinlemeler... ${c.song.t}.`,
+  c => c.song && `Hadi dinleyelim... ${c.song.t}.`,
+  c => c.song && `Geliyor... ${c.song.t}!`
+];
+
 // ── Picking ─────────────────────────────────────────────────
 
 const finish = (text: string) => text
@@ -657,47 +1170,101 @@ const finish = (text: string) => text
   .replace(/,\./g, '.')
   .trim();
 
-function candidates(kind: LineKind, c: Ctx, locale: Locale): string[] {
-  const tr = locale === 'tr';
-  const tpls = kind === 'trivia' ? (tr ? trTrivia(c) : enTrivia(c)) : (tr ? TR : EN)[kind];
-  return tpls.map(f => f(c)).filter((s): s is string => typeof s === 'string' && s.length > 0).map(finish);
+/** One wording that fits: `id` names the template (same id = same wording, whatever song is in it). */
+interface Cand { id: string; text: string }
+
+function cands(group: string, tpls: Tpl[], c: Ctx): Cand[] {
+  return tpls.flatMap((f, i) => {
+    const s = f(c);
+    return typeof s === 'string' && s.length > 0 ? [{ id: `${group}:${i}`, text: finish(s) }] : [];
+  });
 }
 
-function pickFrom(list: string[], rng: Rng, avoid?: string): string {
-  let i = Math.min(list.length - 1, Math.floor(Math.max(0, rng()) * list.length));
-  if (avoid && list.length > 1 && list[i] === avoid) i = (i + 1) % list.length;
-  return list[i]!;
+/**
+ * A random wording, rotated: with `used`, one not said yet this session;
+ * when every one that fits was said, a new round starts, without the one said
+ * last. `avoid`: never the exact text just spoken.
+ */
+function pickFrom(list: Cand[], rng: Rng, used?: Set<string>, avoid?: string): Cand {
+  let pool = list;
+  if (used) {
+    const fresh = list.filter(x => !used.has(x.id));
+    if (fresh.length) pool = fresh;
+    else {
+      let last: string | undefined;
+      for (const id of used) if (list.some(x => x.id === id)) last = id;   // a Set keeps the order things were said in
+      for (const x of list) if (x.id !== last) used.delete(x.id);
+      pool = list.length > 1 ? list.filter(x => x.id !== last) : list;
+    }
+  }
+  let i = Math.min(pool.length - 1, Math.floor(Math.max(0, rng()) * pool.length));
+  if (avoid && pool.length > 1 && pool[i]!.text === avoid) i = (i + 1) % pool.length;
+  const pick = pool[i]!;
+  if (used) { used.delete(pick.id); used.add(pick.id); }
+  return pick;
+}
+
+// How often an "after" / trivia line is one of the whole lines rather than two parts put together.
+const WHOLE_SHARE = 0.3;
+
+/** Whole lines or, when both parts fit, part one + part two: each part rotated on its own. */
+function wholeOrParts(whole: Cand[], first: Cand[], second: Cand[], rng: Rng, data: LineData): string | null {
+  const parts = first.length > 0 && second.length > 0;
+  if (parts && (!whole.length || rng() >= WHOLE_SHARE)) {
+    return finish(`${pickFrom(first, rng, data.used).text} ${pickFrom(second, rng, data.used).text}`);
+  }
+  return whole.length ? pickFrom(whole, rng, data.used, data.avoid).text : null;
+}
+
+function lineFor(k: LineKind, c: Ctx, lang: Locale, rng: Rng, data: LineData): string | null {
+  const en = lang === 'en';
+  if (k === 'trivia') {
+    if (!c.fact) return null;
+    const group = `${lang}:trivia:${c.fact.kind}`;
+    const whole = cands(group, en ? enTrivia(c) : trTrivia(c), c);
+    const facts = cands(`${lang}:fact:${c.fact.kind}`, en ? enFacts(c) : trFacts(c), c);
+    return wholeOrParts(whole, facts, cands(`${lang}:hand`, en ? EN_HANDOVER : TR_HANDOVER, c), rng, data);
+  }
+  if (k === 'after') {
+    return wholeOrParts(cands(`${lang}:after`, (en ? EN : TR).after, c), cands(`${lang}:out`, en ? EN_OUT : TR_OUT, c), cands(`${lang}:next`, (en ? EN : TR).next, c), rng, data);
+  }
+  const list = cands(`${lang}:${k}`, (en ? EN : TR)[k], c);
+  if (!list.length) return null;
+  let line = pickFrom(list, rng, data.used, data.avoid).text;
+  // A greeting / milestone also hands over to the song that's starting.
+  if ((k === 'greeting' || k === 'milestone') && c.song) {
+    const tails = cands(`${lang}:tail:${k}`, (en ? EN_TAIL : TR_TAIL)[k], c);
+    if (tails.length) line = finish(`${line} ${pickFrom(tails, rng, data.used).text}`);
+  }
+  return line;
 }
 
 // When a kind has nothing to say (no previous song, unknown fact), the line falls back.
-const FALLBACK: Partial<Record<LineKind, LineKind>> = { after: 'next', request: 'next', autoplay: 'next', trivia: 'next', next: 'jingle_tag' };
+const FALLBACK: Partial<Record<LineKind, LineKind>> = {
+  after: 'next', request: 'next', autoplay: 'next', trivia: 'next', next: 'jingle_tag', same_artist: 'after', long_song: 'next'
+};
 
 /**
- * One spoken line. Pure apart from `rng` (default Math.random) and `data.now`
- * (default: now). Never empty: a kind without the data it needs falls back to
- * 'next', and 'next' without a song to a station ID.
+ * One spoken line. Pure apart from `rng` (default Math.random), `data.now`
+ * (default: now) and `data.used` (the wordings it picks are added). Never
+ * empty: a kind without the data it needs falls back to 'next', and 'next'
+ * without a song to a station ID.
  */
 export function buildLine(kind: LineKind, data: LineData, locale: Locale, rng: Rng = Math.random): string {
   const lang: Locale = locale === 'tr' ? 'tr' : 'en';
+  const now = data.now ?? new Date();
   const c: Ctx = {
     song: toSong(data.song, lang), prev: toSong(data.prev, lang), seed: toSong(data.seed, lang),
     server: speakServer(data.server, lang),
     count: Math.max(1, Math.floor(data.count ?? 1)),
     fact: data.fact ?? null,
-    hour: lang === 'tr' ? istanbulHour(data.now ?? new Date()) : null
+    hour: lang === 'tr' ? istanbulHour(now) : null,
+    year: now.getUTCFullYear()
   };
   let k: LineKind | undefined = kind;
   while (k) {
-    const list = candidates(k, c, lang);
-    if (list.length) {
-      let line = pickFrom(list, rng, data.avoid);
-      // A greeting / milestone also hands over to the song that's starting.
-      if ((k === 'greeting' || k === 'milestone') && c.song) {
-        const tails = (lang === 'tr' ? TR_TAIL : EN_TAIL)[k].map(f => f(c)).filter((s): s is string => !!s);
-        if (tails.length) line = finish(`${line} ${pickFrom(tails, rng)}`);
-      }
-      return line;
-    }
+    const line = lineFor(k, c, lang, rng, data);
+    if (line) return line;
     k = FALLBACK[k];
   }
   return lang === 'tr' ? 'Dicey Dikkat\'te kalın.' : 'You\'re locked in to D J Dikkat.';

@@ -33,6 +33,7 @@ const TOTALS   = 'all';
 
 // Global boot counter (all guilds combined, resets on restart)
 let tracksSinceBoot = 0;
+let cachedTotalPlays = 0;
 let lastWriteTime: Date | null = null;
 
 const statsCache = new Map<string, GuildStats>();
@@ -49,17 +50,21 @@ function daysAgoKey(daysAgo: number): string {
   return dayKey(d);
 }
 
-const emptyBucket = (): Bucket => ({ songsByTitle: {}, songsByUrl: {}, users: {} });
+// Song titles and links are user input used as keys: a song called "__proto__" or "constructor"
+// must be a plain counter, so the maps have no prototype.
+const dict = <V>(): Record<string, V> => Object.create(null) as Record<string, V>;
+const emptyBucket = (): Bucket => ({ songsByTitle: dict(), songsByUrl: dict(), users: dict() });
 const emptyDay = (): Day => ({ ...emptyBucket(), plays: 0 });
 
 function loadStats(guildId: string): GuildStats {
   let stats = statsCache.get(guildId);
-  if (!stats) statsCache.set(guildId, stats = { totals: emptyBucket(), daily: {} });
+  if (!stats) statsCache.set(guildId, stats = { totals: emptyBucket(), daily: dict() });
   return stats;
 }
 
 export async function loadAll(): Promise<{ guilds: number; counters: number }> {
   statsCache.clear();
+  cachedTotalPlays = 0;
   await pruneOldDays();
 
   const rows = await db.query<{ guild_id: string; period: string; kind: string; item_key: string; label: string | null; count: number }[]>(
@@ -68,7 +73,7 @@ export async function loadAll(): Promise<{ guilds: number; counters: number }> {
     const stats = loadStats(r.guild_id);
     const day = r.period === TOTALS ? null : (stats.daily[r.period] ??= emptyDay());
     const bucket = day ?? stats.totals;
-    if (r.kind === 'title')      bucket.songsByTitle[r.item_key] = r.count;
+    if (r.kind === 'title') { bucket.songsByTitle[r.item_key] = r.count; if (r.period === TOTALS) cachedTotalPlays += r.count; }
     else if (r.kind === 'url')   bucket.songsByUrl[r.item_key]   = { count: r.count, title: r.label || r.item_key };
     else if (r.kind === 'user')  bucket.users[r.item_key]        = { count: r.count, tag: r.label || r.item_key };
     else if (r.kind === 'plays' && day) day.plays = r.count;
@@ -111,6 +116,7 @@ export function recordPlay(guildId: string, p: { title?: string; uri?: string | 
   for (const [bucket, period] of [[stats.totals, TOTALS], [daily, today]] as const) {
     if (title) {
       bucket.songsByTitle[title] = (bucket.songsByTitle[title] ?? 0) + 1;
+      if (period === TOTALS) cachedTotalPlays += 1;
       rows.push(counterRow(guildId, period, 'title', title, null));
     }
     if (uri) {
@@ -157,9 +163,7 @@ export function getStatsMeta(): { tracksSinceBoot: number; lastWriteTime: Date |
 
 /** All-time plays across every guild (website stats strip). */
 export function totalPlays(): number {
-  let sum = 0;
-  for (const { totals } of statsCache.values()) for (const n of Object.values(totals.songsByTitle)) sum += n;
-  return sum;
+  return cachedTotalPlays;
 }
 
 /** Highest `limit` entries of a counter map (used by stats_ui.ts). */

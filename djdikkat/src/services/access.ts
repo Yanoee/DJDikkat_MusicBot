@@ -215,10 +215,18 @@ export function sanitizePermissions(guild: Guild, input: unknown): GuildPermissi
   };
 }
 
-/** Panel access list from the panel: roles that exist, members that are really here (name and avatar read from Discord). */
+// Discord's "this member / user doesn't exist (here)": the only answers that drop a saved person.
+const GONE_CODES = new Set([10007, 10013]);
+
+/**
+ * Panel access list from the panel: roles that exist, members that are really here (name and avatar read from Discord).
+ * A person already on the list stays when Discord can't be asked right now (timeout, rate limit, outage), with
+ * the name and avatar saved before; only Unknown Member / Unknown User take them off.
+ */
 export async function sanitizePanel(guild: Guild, input: unknown): Promise<PanelGrant[]> {
   const out: PanelGrant[] = [];
   const seen = new Set<string>();
+  const saved = new Map(getPermissions(guild.id).panel.filter(g => g.type === 'user').map(g => [g.id, g]));
   let roles = 0, users = 0;
   for (const raw of Array.isArray(input) ? input : []) {
     if (!raw || typeof raw !== 'object') continue;
@@ -228,10 +236,19 @@ export async function sanitizePanel(guild: Guild, input: unknown): Promise<Panel
       roles++;
       out.push({ type, id, level });
     } else if (type === 'user' && users < MAX_PANEL_USERS && /^\d{17,20}$/.test(id)) {
-      const member = await guild.members.fetch(id).catch(() => null);
-      if (!member || member.user.bot) continue;
+      let gone = false;
+      const member = await guild.members.fetch(id).catch((err: { code?: unknown }) => {
+        gone = GONE_CODES.has(Number(err?.code));
+        return null;
+      });
+      const before = saved.get(id);
+      if (member) {
+        if (member.user.bot) continue;
+        out.push({ type, id, level, name: member.displayName.slice(0, 100), avatar: member.displayAvatarURL({ size: 64 }) });
+      } else if (!gone && before) {
+        out.push({ type, id, level, ...(before.name ? { name: before.name } : {}), ...(before.avatar ? { avatar: before.avatar } : {}) });
+      } else continue;
       users++;
-      out.push({ type, id, level, name: member.displayName.slice(0, 100), avatar: member.displayAvatarURL({ size: 64 }) });
     } else continue;
     seen.add(`${type}:${id}`);
   }

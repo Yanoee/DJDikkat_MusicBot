@@ -8,9 +8,10 @@ import assert from 'node:assert/strict';
 import type { LavalinkResponse, Track } from 'shoukaku';
 import type { QueueTrack } from '../src/lib/types.ts';
 import {
-  avoidFor, diversify, noteRejected, pickSeeds, pickSimilar, playedKeys, scoreCandidate, songKey, sourcePlan, variantsOf
+  ARTIST_KEY, avoidFor, noRepeatSince, channelArtist, chooseWithLanguage, detectLanguage, diversify, knownArtists, languageFit, lengthLimitFor, noteRejected, pickSeeds, pickSimilar, playedKeys,
+  recentKeys, scoreCandidate, seedLanguage, songKey, sourcePlan, styleBonus, variantsOf, withinLength
 } from '../src/music/autoplay.ts';
-import type { Hit, Seed, SeedEntry } from '../src/music/autoplay.ts';
+import type { Choice, Hit, Seed, SeedEntry } from '../src/music/autoplay.ts';
 
 // Autoplay logs one debug line per batch; keep test output clean.
 console.debug = () => {};
@@ -400,4 +401,246 @@ test('a Spotify seed asks Spotify recommendations with its own id', async () => 
   assert.ok(asked.includes('sprec:seed_tracks=spSeed'), asked.join(' '));
   assert.ok(!asked.some(id => id.startsWith('spsearch:')), 'no search needed for a Spotify seed');
   assert.ok(picks.length >= 1);
+});
+
+// ── Autoplay settings (style, max length, no repeats, same language) ──
+
+test('style mix (and no settings) picks exactly what the picker always picked', async () => {
+  const a = yuriCase();
+  const before = titles(await pickSimilar(a.resolve, [seed(a.seedTrack)], new Set(), { count: 3 }));
+  const c = yuriCase();
+  const mix = titles(await pickSimilar(c.resolve, [seed(c.seedTrack)], new Set(), { count: 3, style: 'mix', maxLengthMs: null, sameLanguage: false, recent: new Set() }));
+  assert.deepEqual(mix, before);
+});
+
+test('styleBonus: familiar lifts the seeds\' artists, discover new ones, mix is 0', () => {
+  const s = [seed(track('Levitating', 'Dua Lipa'))];
+  const same = track('Physical', 'Dua Lipa');
+  const lately = track('Starboy', 'The Weeknd');
+  const fresh = track('Flowers', 'Miley Cyrus');
+  const known = knownArtists(s, [songKey('Starboy', 'The Weeknd'), 'https://example.com/x', 'core:a~b']);
+  assert.deepEqual([...known].sort(), ['dualipa', 'theweeknd']);
+  assert.equal(styleBonus(same, s, 'mix', known), 0);
+  assert.equal(styleBonus(same, s, undefined, known), 0);
+  assert.ok(styleBonus(same, s, 'familiar', known) > 0);
+  assert.ok(styleBonus(fresh, s, 'familiar', known) < 0);
+  assert.ok(styleBonus(same, s, 'discover', known) < styleBonus(lately, s, 'discover', known));
+  assert.ok(styleBonus(lately, s, 'discover', known) < 0);
+  assert.ok(styleBonus(fresh, s, 'discover', known) > 0);
+});
+
+/** One Dua Lipa seed; her radio has three more of hers and three other artists. */
+function artistCase() {
+  const s = track('Levitating', 'Dua Lipa', { id: 'DuaLevit001' });
+  const recs = [
+    track('Physical', 'Dua Lipa'), track('Flowers', 'Miley Cyrus'), track("Don't Start Now", 'Dua Lipa'),
+    track('Starboy', 'The Weeknd'), track('New Rules', 'Dua Lipa'), track('Bad Habits', 'Ed Sheeran')
+  ];
+  const { resolve } = fakeResolver([['ytrec:', () => search(recs)]]);
+  return { s, resolve };
+}
+const duaCount = (picks: { track: Track }[]) => picks.filter(p => p.track.info.author === 'Dua Lipa').length;
+
+test('style familiar favours the seed\'s artist; discover leaves her out', async () => {
+  const f = artistCase();
+  const familiar = await pickSimilar(f.resolve, [seed(f.s)], new Set(), { count: 3, style: 'familiar' });
+  assert.ok(duaCount(familiar) >= 2, titles(familiar).join(' / '));
+  const d = artistCase();
+  const discover = await pickSimilar(d.resolve, [seed(d.s)], new Set(), { count: 3, style: 'discover' });
+  assert.equal(discover.length, 3);
+  assert.equal(duaCount(discover), 0, titles(discover).join(' / '));
+});
+
+test('style discover also steps away from artists that played lately', async () => {
+  const d = artistCase();
+  const recent = new Set(playedKeys('Blinding Lights', 'The Weeknd'));
+  const picks = await pickSimilar(d.resolve, [seed(d.s)], new Set(), { count: 1, style: 'discover', recent });
+  assert.equal(picks.length, 1);
+  assert.notEqual(picks[0]!.track.info.author, 'The Weeknd');
+});
+
+test('withinLength: no limit, unknown length and short songs pass; long ones do not', () => {
+  assert.equal(withinLength(30 * MIN, null), true);
+  assert.equal(withinLength(30 * MIN, 0), true);
+  assert.equal(withinLength(30 * MIN, undefined), true);
+  assert.equal(withinLength(0, 10 * MIN), true, 'unknown length');
+  assert.equal(withinLength(undefined, 10 * MIN), true);
+  assert.equal(withinLength(Number.NaN, 10 * MIN), true);
+  assert.equal(withinLength(10 * MIN, 10 * MIN), true);
+  assert.equal(withinLength(10 * MIN + 1, 10 * MIN), false);
+});
+
+test('max length leaves out longer songs, keeps unknown lengths', async () => {
+  const s = track('Hell March', 'Frank Klepacki', { id: 'HellMarch01' });
+  const { resolve } = fakeResolver([['ytrec:', () => search([
+    track('Act On Instinct', 'Frank Klepacki', { seconds: 12 * 60 }), track('Grinder', 'Frank Klepacki', { seconds: 0 }),
+    track('Hell March 2', 'Frank Klepacki', { seconds: 240 })
+  ])]]);
+  const picks = titles(await pickSimilar(resolve, [seed(s)], new Set(), { count: 3, style: 'familiar', maxLengthMs: 10 * MIN }));
+  assert.deepEqual(picks.sort(), ['Grinder', 'Hell March 2']);
+});
+
+test('recent keys are treated as played', async () => {
+  const s = track('Hell March', 'Frank Klepacki', { id: 'HellMarch01' });
+  const { resolve } = fakeResolver([['ytrec:', () => search([track('Hell March 2', 'Frank Klepacki'), track('Grinder', 'Frank Klepacki')])]]);
+  const picks = titles(await pickSimilar(resolve, [seed(s)], new Set(), { count: 3, recent: new Set(playedKeys('Hell March 2')) }));
+  assert.deepEqual(picks, ['Grinder']);
+});
+
+test('recentKeys: nothing played or no window gives an empty set, never throws', async () => {
+  assert.equal((await recentKeys('000000000000000001', 6)).size, 0);
+  assert.equal((await recentKeys('000000000000000001', 0)).size, 0);
+  assert.equal((await recentKeys('000000000000000001', Number.NaN)).size, 0);
+});
+
+test('detectLanguage: Turkish, English, other scripts; unclear stays null', () => {
+  assert.equal(detectLanguage('Müslüm Gürses - Affet', 'Müslüm Gürses'), 'tr');
+  assert.equal(detectLanguage('Sen Gel Gönlüm', 'Some Channel'), 'tr');
+  assert.equal(detectLanguage('Aşk Değil', ''), 'tr');
+  assert.equal(detectLanguage('Shape of You (Official Video)', 'Ed Sheeran'), 'en');
+  assert.equal(detectLanguage('Kino - Группа крови', 'Кино'), 'cyrl');
+  assert.equal(detectLanguage('夜に駆ける', 'YOASOBI'), 'jpan');
+  assert.equal(detectLanguage('Kuzu Kuzu', 'Tarkan'), null);
+  assert.equal(detectLanguage('Blinding Lights', 'The Weeknd'), null);
+  assert.equal(detectLanguage('Über den Wolken', 'Reinhard Mey'), null, 'one ü is not Turkish');
+  assert.equal(detectLanguage('', ''), null);
+  assert.equal(detectLanguage('1999', '2Pac'), null);
+});
+
+test('seedLanguage: agreed language, else null; languageFit sorts candidates', () => {
+  const tr = seed(track('Müslüm Gürses - Affet', 'Müslüm Gürses'));
+  const en = seed(track('Shape of You', 'Ed Sheeran'));
+  const unclear = seed(track('Kuzu Kuzu', 'Tarkan'));
+  assert.equal(seedLanguage([tr, unclear]), 'tr');
+  assert.equal(seedLanguage([tr, en]), null, 'mixed');
+  assert.equal(seedLanguage([unclear]), null);
+  assert.equal(languageFit(track('Sen Gel Gönlüm', 'X'), 'tr'), 'match');
+  assert.equal(languageFit(track('Şımarık', 'Tarkan'), 'tr'), 'match');
+  assert.equal(languageFit(track('Kuzu Kuzu', 'Tarkan'), 'tr'), 'unknown');
+  assert.equal(languageFit(track('Shape of You', 'Ed Sheeran'), 'tr'), 'other');
+  assert.equal(languageFit(track('Shape of You', 'Ed Sheeran'), null), 'unknown');
+});
+
+test('chooseWithLanguage: other languages left out, but given up last instead of going quiet', () => {
+  const c = (title: string, score: number, lang: Choice['lang'], related = true): Choice => ({ track: track(title, title), score, seed: 0, related, lang });
+  const mixed = [c('English A', 0.9, 'other'), c('Turkish B', 0.5, 'match'), c('Unclear C', 0.3, 'unknown')];
+  const strict = chooseWithLanguage(mixed, 3, [1, 2], true);
+  assert.deepEqual(titles(strict.chosen), ['Turkish B']);
+  assert.equal(strict.mode, 'ok+lang');
+  // Off: as before.
+  assert.deepEqual(titles(chooseWithLanguage(mixed, 3, [1, 2], false).chosen), ['English A', 'Turkish B']);
+  // Only other-language songs came back: still picks, flagged as relaxed.
+  const onlyOther = [c('English A', 0.9, 'other'), c('English B', 0.6, 'other')];
+  const relaxed = chooseWithLanguage(onlyOther, 3, [1, 2], true);
+  assert.deepEqual(titles(relaxed.chosen), ['English A', 'English B']);
+  assert.equal(relaxed.mode, 'ok+anylang');
+  // A same-language song below the bar wins over relaxing (fallback tiers first).
+  const weak = [c('English A', 0.9, 'other'), c('Turkish low', 0.25, 'match')];
+  assert.deepEqual(titles(chooseWithLanguage(weak, 3, [1, 2], true).chosen), ['Turkish low']);
+});
+
+test('same language end to end: Turkish seed keeps Turkish picks, and never goes quiet over it', async () => {
+  const s = track('Müslüm Gürses - Affet', 'Müslüm Gürses', { id: 'MuslumAff01' });
+  const { resolve } = fakeResolver([['ytrec:', () => search([
+    track('Shape of You', 'Ed Sheeran'), track('Sen Gel Gönlüm', 'Ferdi Tayfur'), track('Bad Habits of You', 'Ed Sheeran'),
+    track('Seni Sevmek', 'Orhan Gencebay'), track('Kuzu Kuzu', 'Tarkan')
+  ])]]);
+  const picks = titles(await pickSimilar(resolve, [seed(s)], new Set(), { count: 3, sameLanguage: true }));
+  assert.equal(picks.length, 3);
+  assert.ok(!picks.includes('Shape of You') && !picks.includes('Bad Habits of You'), picks.join(' / '));
+
+  const only = fakeResolver([['ytrec:', () => search([track('Shape of You', 'Ed Sheeran'), track('Bad Habits of You', 'Ed Sheeran')])]]);
+  const relaxed = await pickSimilar(only.resolve, [seed(s)], new Set(), { count: 3, sameLanguage: true });
+  assert.ok(relaxed.length >= 1, 'relaxed instead of silent');
+});
+
+test('lengthLimitFor: no limit when a seed is longer than it', () => {
+  const short = seed(track('Hell March', 'Frank Klepacki', { seconds: 240 }));
+  const long = seed(track('Deep House Session 2024', 'Some DJ', { seconds: 60 * 60 }));
+  const unknown = seed(track('Radio Edit', 'Some DJ', { seconds: 0 }));
+  assert.equal(lengthLimitFor([short], 10 * MIN), 10 * MIN);
+  assert.equal(lengthLimitFor([short, unknown], 10 * MIN), 10 * MIN);
+  assert.equal(lengthLimitFor([short, long], 10 * MIN), null);
+  assert.equal(lengthLimitFor([short], null), null);
+  assert.equal(lengthLimitFor([short], 0), null);
+});
+
+test('max length: a long seed (60 min mix) still gets long similar mixes', async () => {
+  const s = track('Deep House Session 2024', 'Some DJ', { id: 'DeepMix0001', seconds: 60 * 60 });
+  const { resolve } = fakeResolver([['ytrec:', () => search([
+    track('Deep House Session 2023', 'Some DJ', { seconds: 58 * 60 }), track('Deep House Summer Session', 'Other DJ', { seconds: 62 * 60 })
+  ])]]);
+  const picks = titles(await pickSimilar(resolve, [seed(s)], new Set(), { count: 3, maxLengthMs: 10 * MIN }));
+  assert.equal(picks.length, 2, picks.join(' / '));
+});
+
+test('no repeats is given up last: songs from the window beat silence, session songs never come back', async () => {
+  const s = track('Hell March', 'Frank Klepacki', { id: 'HellMarch01' });
+  const recs = () => search([track('Hell March 2', 'Frank Klepacki'), track('Grinder', 'Frank Klepacki')]);
+  const all = new Set([...playedKeys('Hell March 2'), ...playedKeys('Grinder')]);
+  const relaxed = titles(await pickSimilar(fakeResolver([['ytrec:', recs]]).resolve, [seed(s)], new Set(), { count: 3, recent: all }));
+  assert.ok(relaxed.length >= 1, 'relaxed instead of silent');
+  // Played this session: still left out, even when relaxing.
+  const played = new Set(playedKeys('Grinder'));
+  const picks = titles(await pickSimilar(fakeResolver([['ytrec:', recs]]).resolve, [seed(s)], played, { count: 3, recent: all }));
+  assert.deepEqual(picks, ['Hell March 2']);
+});
+
+test('playedKeys: "... Mix" titles by one artist stay distinct songs', () => {
+  const a = playedKeys('Deep House Mix 2024', 'Some DJ');
+  const b = playedKeys('Deep House Mix 2023', 'Some DJ');
+  assert.deepEqual(a.filter(k => b.includes(k)), [], 'no shared key');
+  assert.ok(!a.includes('some dj|'), a.join(' , '));
+  // Still recognised from history ("Artist - Title" upload, no artist).
+  const history = playedKeys('Some DJ - Deep House Mix 2024 (Official Video)');
+  assert.ok(a.some(k => history.includes(k)), `${a.join(' , ')} vs ${history.join(' , ')}`);
+  assert.ok(!b.some(k => history.includes(k)), 'the 2023 mix is not the 2024 one');
+  // The usual suffix cut still works.
+  assert.ok(playedKeys('Hell March - Remastered 2011', 'Frank Klepacki').includes(songKey('Hell March', 'Frank Klepacki')));
+});
+
+test('channelArtist: the channel as the artist a title would name', () => {
+  assert.equal(channelArtist('Tarkan - Topic'), 'Tarkan');
+  assert.equal(channelArtist('TarkanVEVO'), 'Tarkan');
+  assert.equal(channelArtist('PinkFloydVEVO'), 'Pink Floyd');
+  assert.equal(channelArtist('Tarkan Official'), 'Tarkan');
+  assert.equal(channelArtist('Sezen Aksu'), 'Sezen Aksu');
+  assert.equal(channelArtist('Unofficial'), 'Unofficial');
+});
+
+test('no repeats: a Topic / VEVO / Official upload meets the "Artist - Song" one in the history', () => {
+  // History keeps the title only, like recentKeys reads it.
+  const history = new Set(playedKeys('Tarkan - Kuzu Kuzu (Official Video)', '', 'https://www.youtube.com/watch?v=AAAAAAAAAAA'));
+  for (const author of ['Tarkan', 'Tarkan - Topic', 'TarkanVEVO', 'Tarkan Official']) {
+    const keys = playedKeys('Kuzu Kuzu', author, 'https://www.youtube.com/watch?v=BBBBBBBBBBB');
+    assert.ok(keys.some(k => history.has(k)), author);
+  }
+});
+
+test('knownArtists: the artist entries of recentKeys count, other keys with a colon do not', () => {
+  const known = knownArtists([], [`${ARTIST_KEY}dualipa`, ARTIST_KEY, 'core:a~b', 'https://example.com/x', songKey('Levitating', '')]);
+  assert.deepEqual([...known], ['dualipa']);
+});
+
+test('style discover steps away from an artist only the history knows', async () => {
+  const f = artistCase();
+  const fresh = await pickSimilar(f.resolve, [seed(f.s)], new Set(), { count: 1, style: 'discover', recent: new Set() });
+  assert.equal(fresh[0]?.track.info.author, 'Miley Cyrus');
+  // The plays table's author for a history row whose title doesn't name her (recentKeys' artist entry).
+  const d = artistCase();
+  const known = await pickSimilar(d.resolve, [seed(d.s)], new Set(), { count: 1, style: 'discover', recent: new Set([`${ARTIST_KEY}mileycyrus`]) });
+  assert.equal(known.length, 1);
+  assert.notEqual(known[0]!.track.info.author, 'Miley Cyrus');
+});
+
+test('noRepeatSince: the window never reaches back past a history reset', () => {
+  const now = Date.parse('2026-12-04T12:00:00Z');
+  const sixHours = now - 6 * 3_600_000;
+  assert.equal(noRepeatSince(now, 6), sixHours);
+  assert.equal(noRepeatSince(now, 6, null), sixHours);
+  assert.equal(noRepeatSince(now, 6, 'not a date'), sixHours);
+  // Reset two hours ago: only plays since then count.
+  assert.equal(noRepeatSince(now, 6, '2026-12-04T10:00:00.000Z'), now - 2 * 3_600_000);
+  // Reset before the window: the window as usual.
+  assert.equal(noRepeatSince(now, 6, '2026-12-01T00:00:00.000Z'), sixHours);
 });

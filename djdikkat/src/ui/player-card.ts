@@ -14,14 +14,15 @@ import {
 } from 'discord.js';
 import { FILTERS } from '../music/filters.ts';
 import type { Client, Message, SendableChannels } from 'discord.js';
-import { getInactivityRemaining, clearIdleUiTimer } from '../music/state.ts';
+import { getInactivityRemaining, clearIdleUiTimer, isLive } from '../music/state.ts';
 import type { GuildState } from '../music/state.ts';
 import { setUiMessage, getUiMessage, clearUiMessage, getGuildMemory } from '../services/memory.ts';
 import { guildLocaleVia } from '../services/locale.ts';
 import { logError } from '../lib/errors.ts';
 import { renderNowPlaying } from './np-image.ts';
+import { mdLink } from './pager.ts';
 import { t } from '../i18n/index.ts';
-import { getFeatures, getTransitions } from '../services/features.ts';
+import { getAutoplay, getTransitions } from '../services/features.ts';
 import type { Locale } from '../i18n/index.ts';
 import { config } from '../config.ts';
 
@@ -29,8 +30,21 @@ const controllers = new Map<string, Message>();               // guildId -> card
 const controllerQueues = new Map<string, Promise<void>>();    // guildId -> pending card op
 const QUEUE_TITLE_LIMIT = 25;
 const NOW_PLAYING_TITLE_LIMIT = 50;
-const CARD_REFRESH_MS = 15 * 1000;
+const CARD_REFRESH_MS = 25 * 1000;
 const WEB_ACTOR_SHOWN_MS = 5 * 60 * 1000;
+
+// music/home.ts: the home server's card stays in its 24/7 channel's chat and
+// is only ever edited there (a new one only when it's gone). Null = as usual.
+let homeCard: (guildId: string) => string | null = () => null;
+export function setHomeCard(fn: (guildId: string) => string | null): void {
+  homeCard = fn;
+}
+
+// music/home.ts: what the room's like and vote-skip buttons show. Null = no such buttons.
+let homeRoom: (guildId: string) => { seq: number; likes: number; skips: number; needed: number } | null = () => null;
+export function setHomeRoom(fn: typeof homeRoom): void {
+  homeRoom = fn;
+}
 
 // Website rust theme (website/core/assets/rust.css)
 const COLORS = {
@@ -120,10 +134,10 @@ const who = (track: { requesterId?: string; requesterTag?: string; autoplayFrom?
   return from ? t(locale, 'card.autoplay_from', { title: from }) : (track.requesterTag || t(locale, 'common.unknown'));
 };
 
-const NP_IMAGE = 'np.png';
+const NP_IMAGE = 'np.webp';
 const text = (content: string) => new TextDisplayBuilder().setContent(content);
 const line = () => new SeparatorBuilder().setDivider(true).setSpacing(SeparatorSpacingSize.Small);
-const link = (title: string, uri: string | null | undefined) => uri ? `[${title}](${uri})` : title;
+const link = mdLink;
 /** Discord draws <t:…:R> as "in 3 minutes" and counts it down by itself, no edits needed. */
 const countdown = (atMs: number) => `<t:${Math.floor(atMs / 1000)}:R>`;
 const row = (...buttons: ButtonBuilder[]) => new ActionRowBuilder<ButtonBuilder>().addComponents(...buttons);
@@ -151,7 +165,9 @@ export function panelButton(guildId: string, locale: Locale) {
 function idleCard(guildId: string, state: GuildState, locale: Locale): ContainerBuilder {
   const accent = getGuildMemory(guildId).settings.cardAccent;
   const card = new ContainerBuilder().setAccentColor(accent ? parseInt(accent.slice(1), 16) : COLORS.default).addTextDisplayComponents(text(`-# ${t(locale, 'card.brand')}`));
-  const head = text(`## ${t(locale, 'card.idle.title')}\n${t(locale, 'card.idle.body')}`);
+  // The home server's card: the bot stays in the room, songs come from links pasted under the card.
+  const home = homeCard(guildId) !== null;
+  const head = text(`## ${t(locale, 'card.idle.title')}\n${t(locale, home ? 'card.idle.home' : 'card.idle.body')}`);
   const avatar = state.client?.user?.displayAvatarURL({ size: 128 });
   if (avatar) card.addSectionComponents(new SectionBuilder().addTextDisplayComponents(head).setThumbnailAccessory(new ThumbnailBuilder().setURL(avatar)));
   else card.addTextDisplayComponents(head);
@@ -161,10 +177,12 @@ function idleCard(guildId: string, state: GuildState, locale: Locale): Container
     card.addSeparatorComponents(line())
       .addTextDisplayComponents(text(`**${t(locale, 'card.last_played')}**\n${link(truncate(last.title, NOW_PLAYING_TITLE_LIMIT), last.uri)}`));
   }
-  if (getInactivityRemaining(state) && state.inactivityUntil) {
+  // Autoplay's "stop after" ended the music, not a person.
+  if (state.autoplayStopped) card.addTextDisplayComponents(text(`-# ${t(locale, 'autoplay.stopped', { count: getAutoplay(guildId).stopAfter })}`));
+  if (!home && getInactivityRemaining(state) && state.inactivityUntil) {
     card.addTextDisplayComponents(text(`-# ${t(locale, 'card.leaving', { time: countdown(state.inactivityUntil) })}`));
   }
-  const buttons = last?.title ? [
+  const buttons = last?.title && !home ? [
     new ButtonBuilder().setCustomId(`music:replay:${guildId}`).setLabel(t(locale, 'card.play_again')).setEmoji(cardIcon('replay', '⏮️')).setStyle(ButtonStyle.Primary),
     new ButtonBuilder().setCustomId(`music:disconnect:${guildId}`).setLabel(t(locale, 'card.btn.leave')).setEmoji(cardIcon('leave', '🔌')).setStyle(ButtonStyle.Danger)
   ] : [];
@@ -182,7 +200,7 @@ function statusChips(guildId: string, state: GuildState, locale: Locale): string
   return [
     transitions.enabled && transitions.crossfadeS > 0 ? t(locale, 'card.crossfade', { seconds: transitions.crossfadeS }) : null,
     state.filter ? t(locale, `fx.${state.filter}`) : null,
-    getFeatures(guildId).autoplay.enabled ? t(locale, 'card.chip.autoplay') : null,
+    getAutoplay(guildId).enabled ? t(locale, 'card.chip.autoplay') : null,
     state.loopCurrent ? t(locale, 'card.chip.loop_song') : state.loopQueue ? t(locale, 'card.chip.loop_queue') : null
   ].filter((c): c is string => !!c).map(plain);
 }
@@ -206,11 +224,22 @@ function playingCard(guildId: string, state: GuildState, current: NonNullable<Gu
     next ? `${t(locale, 'card.next', { title: link(truncateQueueTitle(next.info.title), next.info.uri) })}${state.queue.length > 1 ? ` ${t(locale, 'card.more', { count: state.queue.length - 1 })}` : ''}` : null,
     // In the picture's chips when there is a picture
     !withImage && state.filter ? t(locale, 'card.fx', { name: t(locale, `fx.${state.filter}`) }) : null,
-    !withImage && getFeatures(guildId).autoplay.enabled ? t(locale, 'card.autoplay') : null,
+    !withImage && getAutoplay(guildId).enabled ? t(locale, 'card.autoplay') : null,
     state.webActor && Date.now() - state.webActor.at < WEB_ACTOR_SHOWN_MS ? t(locale, 'card.via_web', { name: state.webActor.name }) : null
   ].filter(Boolean).join('  ·  ');
   if (meta) card.addTextDisplayComponents(text(`-# ${meta}`));   // can be empty: nothing next, requester in the picture
-  return card.addSeparatorComponents(line()).addActionRowComponents(...buildButtons(guildId, state, locale).map(r => r.toJSON()));
+  card.addSeparatorComponents(line());
+  // The home server's room: the two buttons every listener may press, above the team's controls.
+  const room = homeRoom(guildId);
+  if (room) {
+    card.addActionRowComponents(row(
+      new ButtonBuilder().setCustomId(`home:like:${room.seq}`).setEmoji('❤️').setStyle(ButtonStyle.Secondary)
+        .setLabel(t(locale, 'home.btn.like', { count: room.likes })),
+      new ButtonBuilder().setCustomId(`home:skip:${room.seq}`).setEmoji(cardIcon('skip', '⏭️')).setStyle(ButtonStyle.Secondary)
+        .setLabel(t(locale, 'home.btn.skip', { count: room.skips, needed: room.needed }))
+    ));
+  }
+  return card.addActionRowComponents(...buildButtons(guildId, state, locale).map(r => r.toJSON()));
 }
 
 /** The card (components v2) with its rendered picture. Falls back to text if rendering fails. */
@@ -242,7 +271,7 @@ export async function buildPayload(guildId: string, state: GuildState, locale: L
       : requesterTag ? { name: member?.displayName ?? requesterTag, avatarUrl: member?.displayAvatarURL({ extension: 'png', size: 128 }) ?? null, label: t(locale, 'card.requested_by') } : null,
     chips: statusChips(guildId, state, locale),
     locale
-  }).catch(err => { logError(err, { guildId, during: 'render now-playing image' }); return null; });
+  }, 'webp').catch(err => { logError(err, { guildId, during: 'render now-playing image' }); return null; });
   return {
     ...base,
     components: [playingCard(guildId, state, current, locale, !!png)],
@@ -255,9 +284,16 @@ export async function buildPayload(guildId: string, state: GuildState, locale: L
  * countdown can start after the last edit). Nothing to redraw while paused or live.
  */
 function syncCardRefresh(guildId: string, state: GuildState): void {
+  // A session that ended (or is ending) never gets a timer: it would redraw a dead card forever.
+  if (!isLive(state)) return clearIdleUiTimer(state);
   if (state.current && (state.paused || state.current.info.isStream)) return clearIdleUiTimer(state);
+  // The home card shows no leave countdown: idle there, nothing changes until a request.
+  if (!state.current && homeCard(guildId)) return clearIdleUiTimer(state);
   if (state.idleUiTimer) return;
-  state.idleUiTimer = setInterval(() => upsertController(guildId, state), CARD_REFRESH_MS);
+  state.idleUiTimer = setInterval(() => {
+    if (!isLive(state)) return clearIdleUiTimer(state);
+    void upsertController(guildId, state);
+  }, CARD_REFRESH_MS);
 }
 
 async function resolveControllerMessage(guildId: string, client: Client | null): Promise<Message | null> {
@@ -292,10 +328,12 @@ function effectMenu(guildId: string, state: GuildState, locale: Locale) {
 /**
  * Icons first, like the website's player: [⏸] [⏭] [⏹] [🔁] [☰], then the effect picker,
  * then Autoplay, Add to playlist and the web panel. Shuffle and Clear live in the queue view.
+ * customId music:<action>:<guildId>:<trackSeq>: a press on a card drawn for an
+ * earlier song is told so instead of acting on the song playing now (buttons.ts).
  */
 function buildButtons(guildId: string, state: GuildState, locale: Locale) {
   const button = (action: string, emoji: ReturnType<typeof cardIcon>, style: ButtonStyle) =>
-    new ButtonBuilder().setCustomId(`music:${action}:${guildId}`).setEmoji(emoji).setStyle(style);
+    new ButtonBuilder().setCustomId(`music:${action}:${guildId}:${state.trackSeq}`).setEmoji(emoji).setStyle(style);
   const loop = button('loop', cardIcon('loop', state.loopCurrent ? '🔂' : '🔁'), state.loopCurrent || state.loopQueue ? ButtonStyle.Success : ButtonStyle.Secondary);
   if (state.loopCurrent) loop.setLabel('1');   // looping this one track, not the queue
   return [row(
@@ -305,7 +343,7 @@ function buildButtons(guildId: string, state: GuildState, locale: Locale) {
     loop,
     button('queue', cardIcon('queue', '📜'), ButtonStyle.Secondary)
   ), effectMenu(guildId, state, locale), row(
-    button('autoplay', cardIcon('autoplay', '♾️'), getFeatures(guildId).autoplay.enabled ? ButtonStyle.Success : ButtonStyle.Secondary).setLabel(t(locale, 'card.btn.autoplay')),
+    button('autoplay', cardIcon('autoplay', '♾️'), getAutoplay(guildId).enabled ? ButtonStyle.Success : ButtonStyle.Secondary).setLabel(t(locale, 'card.btn.autoplay')),
     button('pladd', cardIcon('plus', '➕'), ButtonStyle.Secondary).setLabel(t(locale, 'card.btn.pladd')),
     panelButton(guildId, locale)
   )];
@@ -335,33 +373,42 @@ async function postCard(guildId: string, channel: SendableChannels, payload: Par
 
 /** Create or update the card in place. */
 export function upsertController(guildId: string, state: GuildState): Promise<void> {
-  return enqueueController(guildId, 'upsert', async () => {
-    if (!state.player || !state.textChannelId || !state.client) return;
-    const channel = await fetchSendable(state.client, state.textChannelId);
-    if (!channel) return;
+  return enqueueController(guildId, 'upsert', () => editCard(guildId, state));
+}
 
-    const locale = guildLocaleVia(state.client, guildId);
-    const payload = await buildPayload(guildId, state, locale);
-    syncCardRefresh(guildId, state);
+async function editCard(guildId: string, state: GuildState): Promise<void> {
+  const pinned = homeCard(guildId);
+  const channelId = pinned ?? state.textChannelId;
+  if (!state.player || !channelId || !state.client) return;
+  const channel = await fetchSendable(state.client, channelId);
+  if (!channel) return;
 
-    const current = await resolveControllerMessage(guildId, state.client);
-    if (!current) {
-      await postCard(guildId, channel, payload);
-      return;
-    }
-    // Cards from before components v2 can't be edited into one: replace those.
-    if (current.flags.has(MessageFlags.IsComponentsV2) && await current.edit(payload).then(() => true, () => false)) return;
+  const locale = guildLocaleVia(state.client, guildId);
+  const payload = await buildPayload(guildId, state, locale);
+  syncCardRefresh(guildId, state);
 
-    // Edit failed: send a replacement first, then delete the old card
-    controllers.delete(guildId);
-    if (await postCard(guildId, channel, payload)) await current.delete().catch(() => {});
-    else controllers.set(guildId, current);
-  });
+  const current = await resolveControllerMessage(guildId, state.client);
+  if (!current) {
+    await postCard(guildId, channel, payload);
+    return;
+  }
+  // Cards from before components v2 can't be edited into one: replace those.
+  // The home card in another channel (the layout changed) is replaced too.
+  const editable = current.flags.has(MessageFlags.IsComponentsV2) && (!pinned || current.channelId === pinned);
+  if (editable && await current.edit(payload).then(() => true, () => false)) return;
+  // The home card stays put through a failed edit (rate limit, Discord hiccup); only a deleted one is posted again.
+  if (editable && pinned && await current.fetch(true).then(() => true, () => false)) return;
+
+  // Edit failed: send a replacement first, then delete the old card
+  controllers.delete(guildId);
+  if (await postCard(guildId, channel, payload)) await current.delete().catch(() => {});
+  else controllers.set(guildId, current);
 }
 
 /** Recreate the card at the bottom of the channel (new track). */
 export function repostController(guildId: string, state: GuildState): Promise<void> {
   return enqueueController(guildId, 'repost', async () => {
+    if (homeCard(guildId)) return editCard(guildId, state); // the home card is edited, never moved
     if (!state.player || !state.textChannelId || !state.client) return;
     clearIdleUiTimer(state);
     const channel = await fetchSendable(state.client, state.textChannelId);
@@ -381,6 +428,7 @@ export function repostController(guildId: string, state: GuildState): Promise<vo
 
 export function removeController(guildId: string, client: Client | null): Promise<void> {
   return enqueueController(guildId, 'remove', async () => {
+    if (homeCard(guildId)) return; // the home card stays while the bot is away; the next join edits it
     const current = controllers.get(guildId) ?? await resolveControllerMessage(guildId, client);
     if (current) {
       await current.delete().catch(() => {});

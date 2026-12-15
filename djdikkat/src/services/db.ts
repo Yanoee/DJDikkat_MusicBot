@@ -22,7 +22,8 @@ function getPool(): Pool {
     database: config.db.name,
     user:     config.db.user,
     password: config.db.password,
-    connectionLimit: 5,
+    connectionLimit: 8,
+    enableKeepAlive: true,
     charset:  'utf8mb4',
     timezone: 'Z' // DATETIME columns hold UTC
   });

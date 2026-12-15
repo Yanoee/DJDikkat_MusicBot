@@ -6,8 +6,9 @@
  * transitions, smart autoplay, radio host, search, new look)
  * and "open your free web panel". Tracked in update7Posted.
  * Owner only: POST /update-post with dryRun, or confirm
- * "UPDATE". One post per second; servers already posted are
- * remembered, so a second run never posts twice.
+ * "UPDATE"; POST /update-post/stop ends a run early. One post
+ * per second; servers already posted are remembered, so a
+ * second run never posts twice.
  * Author: Yanoee
  ************************************************************/
 import {
@@ -24,6 +25,7 @@ import { config } from '../config.ts';
 import { LOCALES, t } from '../i18n/index.ts';
 import type { Locale } from '../i18n/index.ts';
 import { errMsg } from '../lib/errors.ts';
+import { memoPromise } from '../lib/memo.ts';
 
 const STEP_MS = 1000;
 const ACCENT = 0x3b82c4;
@@ -33,17 +35,21 @@ const banners = new Map<Locale, Promise<Buffer>>();
 const sleep = (ms: number) => new Promise(r => setTimeout(r, ms));
 const text = (content: string) => new TextDisplayBuilder().setContent(content);
 
-const status = { running: false, total: 0, posted: 0, noChannel: 0, failed: 0, finishedAt: null as string | null };
+const status = { running: false, total: 0, posted: 0, noChannel: 0, failed: 0, stopRequested: false, finishedAt: null as string | null };
 export const updatePostStatus = () => status;
+
+/** Stops a running post after the server it is on (servers already posted stay remembered). */
+export function stopUpdatePost(): void {
+  if (status.running) status.stopRequested = true;
+}
 
 /** The channel post. `attachments: []` + the new file: a language switch replaces the banner too. */
 export async function buildUpdatePost(guild: Guild, locale: Locale) {
-  if (!banners.has(locale)) {
-    banners.set(locale, renderLaunch({
-      kicker: t(locale, 'update.img.kicker'), tagline: t(locale, 'update.img.tagline'),
-      chips: t(locale, 'update.img.chips').split(',').map(s => s.trim()), locale
-    }));
-  }
+  // Drawn once per language; a failed draw is dropped so the next post tries again.
+  const png = await memoPromise(banners, locale, () => renderLaunch({
+    kicker: t(locale, 'update.img.kicker'), tagline: t(locale, 'update.img.tagline'),
+    chips: t(locale, 'update.img.chips').split(',').map(s => s.trim()), locale
+  }));
   const site = config.publicUrl;
   const links = new ActionRowBuilder<ButtonBuilder>().addComponents(
     new ButtonBuilder().setStyle(ButtonStyle.Link).setLabel(t(locale, 'launch.btn.panel')).setEmoji('🎛️').setURL(`${site}/dashboard/${guild.id}`),
@@ -65,7 +71,7 @@ export async function buildUpdatePost(guild: Guild, locale: Locale) {
     .addSeparatorComponents(new SeparatorBuilder().setDivider(true).setSpacing(SeparatorSpacingSize.Small))
     .addActionRowComponents(links)
     .addActionRowComponents(language);
-  const file = new AttachmentBuilder(await banners.get(locale)!, { name: IMAGE });
+  const file = new AttachmentBuilder(png, { name: IMAGE });
   return { components: [card], files: [file], attachments: [], flags: MessageFlags.IsComponentsV2 as const };
 }
 
@@ -90,7 +96,7 @@ export async function sendUpdatePreview(client: Client<true>, guildId: string, u
 
 export function startUpdatePost(client: Client<true>): boolean {
   if (status.running) return false;
-  Object.assign(status, { running: true, total: 0, posted: 0, noChannel: 0, failed: 0, finishedAt: null });
+  Object.assign(status, { running: true, total: 0, posted: 0, noChannel: 0, failed: 0, stopRequested: false, finishedAt: null });
   run(client).catch(err => console.error(`[UPDATE] stopped: ${errMsg(err)}`))
     .finally(() => { status.running = false; status.finishedAt = new Date().toISOString(); });
   return true;
@@ -101,6 +107,7 @@ async function run(client: Client<true>): Promise<void> {
   const done = new Set(getConfig('update7Posted') ?? []);
   status.total = guilds.length;
   for (const guild of guilds) {
+    if (status.stopRequested) return;
     const channel = findAnnouncementChannel(guild, getGuildMemory(guild.id).settings);
     if (!channel) status.noChannel++;
     else {

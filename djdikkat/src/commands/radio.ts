@@ -9,13 +9,16 @@
  * Author: Yanoee
  ************************************************************/
 import { MessageFlags } from 'discord.js';
+import type { GuildMember } from 'discord.js';
 import { RADIO_EVERY, RADIO_VOLUMES, getRadio, isJingleUrl } from '../services/features.ts';
 import type { Radio, RadioEvery, RadioVolume } from '../services/features.ts';
 import { setRadio, testRadio } from '../music/radio.ts';
 import { peekState } from '../music/state.ts';
+import { getPermissions, isManager } from '../services/access.ts';
+import type { Denial } from '../services/access.ts';
 import { localizations, t } from '../i18n/index.ts';
 import type { Locale, MessageKey } from '../i18n/index.ts';
-import { canControlPlayback, ephemeral, slash, userLocale } from './shared.ts';
+import { canControlPlayback, slash, userLocale } from './shared.ts';
 import type { Command } from './shared.ts';
 
 /** Typed in `jingle:` to go back to the stock jingles (both languages work everywhere). */
@@ -47,7 +50,21 @@ function reply(locale: Locale, key: MessageKey, s: Radio): string {
 ${t(locale, 'radio.off_note')}`;
 }
 
-const TEST_REPLY = { spoken: 'radio.test.spoken', not_playing: 'radio.test.not_playing', failed: 'radio.test.failed' } as const satisfies Record<string, MessageKey>;
+/**
+ * Decision 7: a server's own jingle plays to everyone in voice every 15 songs,
+ * long after this command, so setting or resetting it is a DJ's call even
+ * where /radio itself is open to everyone: Manage Server, or one of the
+ * server's DJ roles. A server with no DJ role leaves it to Manage Server.
+ */
+function jingleDenial(member: GuildMember): Denial | null {
+  if (isManager(member)) return null;
+  const { djRoles } = getPermissions(member.guild.id);
+  if (!djRoles.length) return { key: 'radio.jingle_admins' };
+  if (djRoles.some(id => member.roles.cache.has(id))) return null;
+  return { key: 'perm.role', vars: { roles: djRoles.map(id => `<@&${id}>`).join(' ') } };
+}
+
+const TEST_REPLY ={ spoken: 'radio.test.spoken', not_playing: 'radio.test.not_playing', failed: 'radio.test.failed' } as const satisfies Record<string, MessageKey>;
 
 export const radio: Command = {
   data: slash('radio', 'cmd.radio')
@@ -95,6 +112,8 @@ export const radio: Command = {
       .setDescription(t('en', 'cmd.radio.test'))
       .setDescriptionLocalizations(localizations('cmd.radio.test'))),
   async execute(interaction) {
+    // First: saving redraws the player card and the test waits for the voice, both longer than Discord's 3 s.
+    await interaction.deferReply({ flags: MessageFlags.Ephemeral });
     const locale = userLocale(interaction);
     const next: Partial<Radio> = {};
     const on = interaction.options.getBoolean('on');
@@ -112,36 +131,35 @@ export const radio: Command = {
     if (volume !== null && RADIO_VOLUMES.includes(volume as RadioVolume)) next.volume = volume as RadioVolume;
     if (jingles !== null) next.jingles = jingles;
     if (jingle !== null) {
+      const denied = jingleDenial(interaction.member);
+      if (denied) return interaction.editReply(t(locale, denied.key, denied.vars));
       // Checked here (not only in cleanRadio, which would quietly keep the old link) so a typo gets an answer.
       if (isResetWord(jingle)) next.jingleUrl = null;
       else if (isJingleUrl(jingle.trim())) next.jingleUrl = jingle.trim();
-      else return interaction.reply(ephemeral(t(locale, 'radio.jingle_bad')));
+      else return interaction.editReply(t(locale, 'radio.jingle_bad'));
     }
 
     if (!Object.keys(next).length && !test) {
-      return interaction.reply(ephemeral(reply(locale, 'radio.summary', getRadio(interaction.guildId))));
+      return interaction.editReply(reply(locale, 'radio.summary', getRadio(interaction.guildId)));
     }
     // Everything but on/off (the test included) is locked while the host is off, same as the panel,
     // unless this same command turns it on.
     const changesMore = Object.keys(next).some(k => k !== 'enabled') || test;
     if (changesMore && !(next.enabled ?? getRadio(interaction.guildId).enabled)) {
-      return interaction.reply(ephemeral(t(locale, 'radio.locked')));
+      return interaction.editReply(t(locale, 'radio.locked'));
     }
     // While the bot is in voice, only listeners in its channel change what they hear (like /transitions).
+    // canControlPlayback answers a refusal itself (as the deferred reply's follow-up).
     const state = peekState(interaction.guildId);
     if (state?.voiceChannelId) {
       if (!await canControlPlayback(interaction, state)) return;
       state.textChannelId = interaction.channelId;
     }
-    // The voice can take a few seconds to load, longer than Discord waits for a first answer.
-    if (test && !interaction.deferred && !interaction.replied) await interaction.deferReply({ flags: MessageFlags.Ephemeral });
 
     const lines: string[] = [];
     const saved = Object.keys(next).length ? await setRadio(interaction.guildId, next) : getRadio(interaction.guildId);
     if (Object.keys(next).length) lines.push(reply(locale, 'radio.updated', saved));
     if (test) lines.push(t(locale, TEST_REPLY[await testRadio(interaction.guildId)] ?? 'radio.test.failed'));
-    const text = lines.join('\n');
-    if (interaction.deferred && !interaction.replied) return interaction.editReply(text);
-    return interaction.replied ? interaction.followUp(ephemeral(text)) : interaction.reply(ephemeral(text));
+    return interaction.editReply(lines.join('\n'));
   }
 };

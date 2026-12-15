@@ -16,12 +16,20 @@
  * artist, shared title words, how many lists agree, length)
  * and penalised for what the server skipped lately or for
  * versions nobody asked for (nightcore, 1 hour loops, ...).
+ * The server's autoplay settings then shape the batch: style
+ * (familiar / mix / discover artists), a max length, no
+ * repeats of what played in the last hours, and the seeds'
+ * language (dropped only when it alone would leave nothing).
  * Author: Yanoee
  ************************************************************/
 import type { Track } from 'shoukaku';
 import { fold, matchScore, tracksOf } from './search.ts';
 import type { Resolver } from './search.ts';
 import type { QueueTrack } from '../lib/types.ts';
+import type { AutoplayStyle } from '../services/features.ts';
+import { HISTORY_MAX, getHistoryPage } from '../services/memory.ts';
+import * as db from '../services/db.ts';
+import { getConfig } from '../services/config-store.ts';
 
 export const AUTOPLAY_BATCH = 3;
 
@@ -61,6 +69,18 @@ export function variantsOf(title: string): Set<string> {
 const squash = (text: string) => tokens(text).join('');
 
 /**
+ * A channel name as the artist people would write in a title: "Tarkan -
+ * Topic", "TarkanVEVO" and "Tarkan Official" → "Tarkan", "PinkFloydVEVO" →
+ * "Pink Floyd". Not folded.
+ */
+export function channelArtist(author: string): string {
+  let name = author.replace(/\s*-\s*topic\s*$/i, '').replace(/\s*\bofficial\s*$/i, '');
+  // VEVO channels run the words together: split them where the case changes.
+  if (/vevo\s*$/i.test(name)) name = name.replace(/\s*vevo\s*$/i, '').replace(/(\p{Ll})(\p{Lu})/gu, '$1 $2');
+  return name.trim() || author.trim();
+}
+
+/**
  * Artist keys of a track, folded and space-free so "DuaLipaVEVO", "Dua Lipa -
  * Topic" and "Dua Lipa" agree; "Calvin Harris, Dua Lipa" gives both.
  */
@@ -78,7 +98,7 @@ const NOISE_BRACKET = /\b(official|video|audio|lyrics?|hd|hq|4k|remaster(ed)?|vi
  * "[HD]", "(feat. X)"), a trailing "ft. X", Spotify's " - Remastered 2011" and
  * an "Artist - " prefix (when it is the author) removed. Not folded.
  */
-export function cleanTitle(title: string, author = ''): string {
+export function cleanTitle(title: string, author = '', suffixes = true): string {
   let text = title.replace(/[([{【]([^)\]}】]*)[)\]}】]/g, (whole, inner: string) => (NOISE_BRACKET.test(inner) ? ' ' : whole));
   text = text.replace(/\s+(?:feat\.?|ft\.?|featuring)\s+.*$/i, '');
   const parts = text.split(/\s+[-–—|]\s+/);
@@ -88,7 +108,7 @@ export function cleanTitle(title: string, author = ''): string {
     if (head && artists.some(a => head === a || (Math.min(a.length, head.length) >= 4 && (head.includes(a) || a.includes(head))))) parts.shift();
   }
   // Spotify style suffix: "Song - Remastered 2011", "Song - From Barbie The Album", "Song - Live".
-  while (parts.length > 1 && /\b(remaster(ed)?|version|edit|from|live|mono|stereo|mix)\b/i.test(parts.at(-1)!)) parts.pop();
+  while (suffixes && parts.length > 1 && /\b(remaster(ed)?|version|edit|from|live|mono|stereo|mix)\b/i.test(parts.at(-1)!)) parts.pop();
   const out = parts.join(' - ').replace(/\s+/g, ' ').trim();
   return out || title.trim();
 }
@@ -111,8 +131,8 @@ const hasGenre = (title: string) => tokens(title).some(w => GENRE_WORDS.has(w));
  * source still counts as played ("Sezen Aksu - Gülümse (Official Video)" by
  * Sezen Aksu and Spotify's "Gülümse" give the same key).
  */
-export const songKey = (title: string, author = '') =>
-  `${tokens(cleanTitle(title, author)).join(' ')}|${artistKeys(author)[0] ?? ''}`;
+export const songKey = (title: string, author = '', suffixes = true) =>
+  `${tokens(cleanTitle(title, author, suffixes)).join(' ')}|${artistKeys(author)[0] ?? ''}`;
 
 /**
  * Every key a track can be "played" under, for building and checking the
@@ -120,8 +140,20 @@ export const songKey = (title: string, author = '') =>
  * uploads, "Artist - Title") count too.
  */
 export function playedKeys(title: string, author = '', uri?: string | null): string[] {
-  const keys = [songKey(title, author), songKey(title), songKey(cleanTitle(title, author)), ...coreKeys(title, author)];
-  if (author) keys.push(songKey(`${author} - ${cleanTitle(title, author)}`));
+  const sources: [text: string, by: string][] = [[title, author], [title, ''], [cleanTitle(title, author), '']];
+  // The channel cleaned up ("Tarkan - Topic" → "Tarkan"), as a "Tarkan - Kuzu Kuzu" upload in the history would say it.
+  if (author) sources.push([`${channelArtist(author)} - ${cleanTitle(title, author)}`, '']);
+  // A " - ... Mix" suffix cut can leave only the artist ("Some DJ - Deep House Mix
+  // 2024" → "some dj"), a key every song of theirs would share: keep that one whole.
+  const own = new Set([...artistKeys(author), squash(author)]);
+  const keys = sources.map(([text, by]) => {
+    const key = songKey(text, by);
+    const name = key.slice(0, key.lastIndexOf('|')).replace(/ /g, '');
+    return !name || own.has(name) ? songKey(text, by, false) : key;
+  });
+  // History has no artist: its titles get the uncut key too, to meet the one above.
+  if (!author) keys.push(songKey(title, '', false));
+  keys.push(...coreKeys(title, author));
   if (uri) keys.push(uri);
   return [...new Set(keys)];
 }
@@ -291,16 +323,16 @@ export function scoreCandidate(track: Track, hits: Hit[], seeds: Seed[], avoid?:
  * Pure. The first `count` items (already best-first), at most one per artist
  * when there are enough different artists, never more than two. Every credited
  * artist counts, so "Cold Heart" (Elton John, Dua Lipa) after a Dua Lipa song
- * is a second Dua Lipa song.
+ * is a second Dua Lipa song. `caps` widens that (the familiar style).
  */
-export function diversify<T extends { track: Track }>(items: T[], count: number): T[] {
+export function diversify<T extends { track: Track }>(items: T[], count: number, caps: readonly number[] = [1, 2]): T[] {
   const out: T[] = [];
   const perArtist = new Map<string, number>();
   const artistsOf = (item: T) => {
     const keys = artistKeys(item.track.info.author);
     return keys.length ? keys : [squash(item.track.info.author)];
   };
-  for (const cap of [1, 2]) {
+  for (const cap of caps) {
     for (const item of items) {
       if (out.length >= count) return out;
       if (out.includes(item)) continue;
@@ -311,6 +343,179 @@ export function diversify<T extends { track: Track }>(items: T[], count: number)
     }
   }
   return out;
+}
+
+export interface Choice { track: Track; score: number; seed: number; related: boolean; lang?: LangFit }
+
+/**
+ * Pure. The batch from scored candidates (best first): those that pass, else
+ * songs at least related to a seed, else the single best one with a low bar.
+ * Autoplay's job is to keep the music going.
+ */
+export function choosePicks<T extends Choice>(scored: T[], count: number, caps: readonly number[] = [1, 2]): { chosen: T[]; mode: string } {
+  const ok = diversify(scored.filter(c => c.score >= PASS_SCORE), count, caps);
+  if (ok.length) return { chosen: ok, mode: 'ok' };
+  const related = diversify(scored.filter(c => c.related && c.score >= LOW_SCORE), count, caps);
+  if (related.length) return { chosen: related, mode: 'related' };
+  return { chosen: scored.filter(c => c.score >= LOW_SCORE).slice(0, 1), mode: 'lowbar' };
+}
+
+/**
+ * Pure. choosePicks, keeping out songs clearly in another language than the
+ * seeds when `sameLanguage` is on. Language is the last thing given up: only
+ * when every fallback still finds nothing does it pick from all songs, so the
+ * setting can never be the reason autoplay goes quiet.
+ */
+export function chooseWithLanguage<T extends Choice>(scored: T[], count: number, caps: readonly number[], sameLanguage: boolean): { chosen: T[]; mode: string } {
+  if (!sameLanguage || !scored.some(c => c.lang === 'other')) return choosePicks(scored, count, caps);
+  const strict = choosePicks(scored.filter(c => c.lang !== 'other'), count, caps);
+  if (strict.chosen.length) return { chosen: strict.chosen, mode: `${strict.mode}+lang` };
+  const relaxed = choosePicks(scored, count, caps);
+  return { chosen: relaxed.chosen, mode: `${relaxed.mode}+anylang` };
+}
+
+// ── Settings: style, length, language (pure, exported for tests) ──
+
+// Style nudges on top of scoreCandidate; 'mix' adds nothing (the picker as it always was).
+const W_FAMILIAR = 0.2;        // familiar: a seed's artist (half for the artist named in the title)
+const W_FAMILIAR_OTHER = 0.1;  // familiar: anyone else
+const W_DISCOVER_SEED = 0.35;  // discover: a seed's artist (more than the same-artist bonus it got)
+const W_DISCOVER_KNOWN = 0.2;  // discover: an artist that played lately
+const W_DISCOVER_NEW = 0.1;    // discover: an artist not heard this session
+const W_LANG = 0.1;            // same language: a song clearly in the seeds' language
+
+/** Per-artist caps for diversify: familiar lets a seed's artist come back. */
+export const styleCaps = (style?: AutoplayStyle): readonly number[] => (style === 'familiar' ? [2, 3] : [1, 2]);
+
+/** Prefix of the artist entries recentKeys adds (a key no song or link ever has). */
+export const ARTIST_KEY = 'artist:';
+
+/**
+ * Artists of the seeds plus those inside played keys: songKey's
+ * "title words|artist" and recentKeys' "artist:" entries. songKey never has a
+ * ':', so links and core: keys are skipped.
+ */
+export function knownArtists(seeds: Seed[], keys: Iterable<string> = []): Set<string> {
+  const out = new Set(seeds.flatMap(s => artistKeys(s.track.info.author)));
+  for (const k of keys) {
+    if (k.startsWith(ARTIST_KEY)) {
+      if (k.length > ARTIST_KEY.length) out.add(k.slice(ARTIST_KEY.length));
+      continue;
+    }
+    if (k.includes(':')) continue;
+    const artist = k.slice(k.lastIndexOf('|') + 1);
+    if (artist) out.add(artist);
+  }
+  return out;
+}
+
+/**
+ * How the style moves a candidate's score. familiar: the seeds' artists up,
+ * others a little down. discover: the seeds' artists well down, artists that
+ * played lately (`known`) down, new ones up. mix: 0.
+ */
+export function styleBonus(track: Track, seeds: Seed[], style: AutoplayStyle | undefined, known: Set<string>): number {
+  if (style !== 'familiar' && style !== 'discover') return 0;
+  const best = Math.max(0, ...seeds.map(s => artistMatch(track, s.track)));
+  if (style === 'familiar') return best >= 1 ? W_FAMILIAR : best > 0 ? W_FAMILIAR / 2 : -W_FAMILIAR_OTHER;
+  if (best >= 1) return -W_DISCOVER_SEED;
+  if (best > 0 || artistKeys(track.info.author).some(a => known.has(a))) return -W_DISCOVER_KNOWN;
+  return W_DISCOVER_NEW;
+}
+
+/** Max length: false only for a known length over the limit. No limit (null / 0) or an unknown length passes. */
+export function withinLength(lengthMs: number | null | undefined, maxLengthMs: number | null | undefined): boolean {
+  if (!maxLengthMs || !Number.isFinite(maxLengthMs) || maxLengthMs <= 0) return true;
+  if (!lengthMs || !Number.isFinite(lengthMs) || lengthMs <= 0) return true;
+  return lengthMs <= maxLengthMs;
+}
+
+/**
+ * The max length to apply for these seeds: none when a seed itself is longer
+ * (people are asking for long mixes / sets, and the limit would leave nothing).
+ */
+export function lengthLimitFor(seeds: Seed[], maxLengthMs: number | null | undefined): number | null {
+  if (!maxLengthMs || seeds.some(s => !withinLength(s.track.info.length, maxLengthMs))) return null;
+  return maxLengthMs;
+}
+
+// Non-Latin scripts: enough of a title's letters in one decides it.
+const SCRIPTS: [code: string, re: RegExp][] = [
+  ['cyrl', /\p{Script=Cyrillic}/u], ['arab', /\p{Script=Arabic}/u], ['grek', /\p{Script=Greek}/u],
+  ['hebr', /\p{Script=Hebrew}/u], ['deva', /\p{Script=Devanagari}/u], ['hang', /\p{Script=Hangul}/u],
+  ['thai', /\p{Script=Thai}/u], ['cjk', /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}]/u]
+];
+const KANA = /[\p{Script=Hiragana}\p{Script=Katakana}]/u;
+
+/**
+ * Latin-script languages: letters only that language uses ([re, points each,
+ * max]) and common title words (folded, 1 point each, max 3). Add a language
+ * by adding a row.
+ */
+const LATIN: { code: string; letters: [RegExp, number, number][]; words: Set<string> }[] = [
+  {
+    code: 'tr',
+    letters: [[/[ğışĞİŞ]/g, 2, 4], [/[çöüÇÖÜ]/g, 0.5, 1.5]],
+    words: new Set([
+      'ask', 'sevda', 'sevdam', 'sevgili', 'sevgilim', 'gonul', 'gonlum', 'yar', 'yarim', 'kalp', 'kalbim', 'sen', 'ben',
+      'beni', 'seni', 'bana', 'sana', 'benim', 'senin', 'gel', 'gitme', 'yok', 'degil', 'bir', 'gibi', 'icin', 'cok',
+      'hic', 'gece', 'gunes', 'yalan', 'dunya', 'hayat', 'aglama', 'ayrilik', 'guzel', 'turku', 'halay', 'zeybek',
+      'arabesk', 'sozleri', 'sarki', 'klip', 'olur', 'olmaz', 'nasil', 'neden', 'simdi', 'bugun', 'yine', 'artik',
+      'canim', 'kader', 'hasret', 'sevmek', 'seviyorum', 'derdim', 'yagmur', 'kiz', 'gozlerin', 'gozler', 'unutma'
+    ])
+  },
+  {
+    code: 'en',
+    letters: [],
+    words: new Set([
+      'the', 'you', 'your', 'love', 'me', 'my', 'im', 'dont', 'cant', 'wont', 'baby', 'heart', 'night', 'never',
+      'forever', 'time', 'life', 'girl', 'boy', 'dance', 'want', 'feel', 'know', 'what', 'when', 'where', 'this', 'that',
+      'with', 'without', 'all', 'way', 'world', 'come', 'it', 'is', 'are', 'be', 'we', 'our', 'of', 'to', 'and', 'back',
+      'down', 'up', 'light', 'lights', 'tonight', 'dream', 'dreams', 'home', 'away', 'together', 'again', 'stay', 'give',
+      'take', 'make', 'say', 'like', 'just', 'every', 'nothing', 'somebody', 'someone', 'little', 'good', 'bad', 'fire',
+      'rain', 'sky', 'summer', 'kiss', 'hold', 'alone', 'crazy', 'lonely', 'tears', 'goodbye', 'everybody', 'tell'
+    ])
+  }
+];
+
+/**
+ * Pure. The language a song's title (and artist name) is in: a script code
+ * ("cyrl", "jpan", ...) or a Latin language ("tr", "en"); null when unclear,
+ * e.g. "Tarkan - Kuzu Kuzu" or "Blinding Lights" carry too little to say.
+ */
+export function detectLanguage(title: string, author = ''): string | null {
+  const raw = `${title} ${author}`;
+  const letters = raw.match(/\p{L}/gu) ?? [];
+  if (!letters.length) return null;
+  for (const [code, re] of SCRIPTS) {
+    const n = letters.filter(ch => re.test(ch)).length;
+    if (n >= 2 && n >= letters.length * 0.4) return code === 'cjk' ? (letters.some(ch => KANA.test(ch)) ? 'jpan' : 'hani') : code;
+  }
+  const words = new Set(tokens(cleanTitle(title, author)));
+  let best: string | null = null;
+  let top = 0;
+  let second = 0;
+  for (const lang of LATIN) {
+    let score = Math.min(3, [...words].filter(w => lang.words.has(w)).length);
+    for (const [re, each, max] of lang.letters) score += Math.min(max, (raw.match(re)?.length ?? 0) * each);
+    if (score > top) { second = top; top = score; best = lang.code; } else if (score > second) second = score;
+  }
+  return top >= 1.5 && top >= 2 * second ? best : null;
+}
+
+/** Pure. The seeds' language when every seed that says one agrees; null when unclear or mixed. */
+export function seedLanguage(seeds: Seed[]): string | null {
+  const found = new Set(seeds.map(s => detectLanguage(s.track.info.title, s.track.info.author)).filter((l): l is string => !!l));
+  return found.size === 1 ? [...found][0]! : null;
+}
+
+export type LangFit = 'match' | 'unknown' | 'other';
+
+/** Pure. A candidate against the seeds' language: same, can't tell, or clearly another one. */
+export function languageFit(track: Track, lang: string | null): LangFit {
+  if (!lang) return 'unknown';
+  const mine = detectLanguage(track.info.title, track.info.author);
+  return !mine ? 'unknown' : mine === lang ? 'match' : 'other';
 }
 
 // ── Sources ──────────────────────────────────────────────────
@@ -336,17 +541,31 @@ export function sourcePlan(seed: Track, first: boolean): { name: string; primary
   return first ? [...yt, { name: 'sprec', primary: true }] : [{ name: 'ytrec', primary: true }, { name: 'sprec', primary: true }];
 }
 
-export interface PickOptions { count?: number; avoid?: Avoid; guildId?: string }
+export interface PickOptions {
+  count?: number;
+  avoid?: Avoid;
+  guildId?: string;
+  /** familiar = the seeds' artists, mix = as scored (default), discover = new artists. */
+  style?: AutoplayStyle;
+  /** Songs longer than this are left out; unknown lengths pass. null / 0 = no limit; ignored when a seed is longer. */
+  maxLengthMs?: number | null;
+  /** Keep to the seeds' language when it is clear; given up only if nothing else is left. */
+  sameLanguage?: boolean;
+  /** Keys of songs this server played in the last hours (recentKeys): treated as played, given up only if nothing else is left. */
+  recent?: Set<string>;
+}
 export interface AutoplayPick { track: Track; seed: Track; score: number }
 
 /**
  * Up to `count` songs like `seeds` (from pickSeeds) that aren't in `played`
- * (playedKeys / songKey keys and links of what this server played lately).
+ * or `opts.recent` (playedKeys / songKey keys and links of what this server
+ * played lately), shaped by the autoplay settings in `opts`.
  * Never throws; [] when nothing at all came back.
  */
 export async function pickSimilar(resolve: Resolver, seeds: Seed[], played: Set<string>, opts: PickOptions = {}): Promise<AutoplayPick[]> {
   const count = opts.count ?? AUTOPLAY_BATCH;
   const avoid = opts.avoid ?? (opts.guildId ? avoidFor(opts.guildId) : undefined);
+  const { style, recent } = opts;
   if (!seeds.length) return [];
   const deadline = Date.now() + TOTAL_MS;
 
@@ -404,48 +623,173 @@ export async function pickSimilar(resolve: Resolver, seeds: Seed[], played: Set<
 
   // Pool: one entry per song (same video, or same title + artist from another service).
   const seedKeys = new Set(seeds.flatMap(s => playedKeys(s.track.info.title, s.track.info.author, s.track.info.uri)));
-  const pool = new Map<string, { track: Track; hits: Hit[] }>();
-  const byId = new Map<string, string>();
-  const byCore = new Map<string, string>();
   const SOURCE_RANK: Record<string, number> = { ytmusic: 0, youtube: 1, spotify: 2 };
-  for (const r of results) {
-    r.tracks.forEach((track, rank) => {
-      const { title, author, uri, identifier } = track.info;
-      if (!uri || track.info.isStream) return;
-      const keys = playedKeys(title, author, uri);
-      if (keys.some(k => played.has(k) || seedKeys.has(k))) return;
-      // Same song from another uploader ("... - 08. Deceiver (Re-Master)") joins the first one's entry.
-      const cores = keys.filter(k => k.startsWith('core:'));
-      const key = byId.get(identifier) ?? cores.map(k => byCore.get(k)).find(Boolean) ?? songKey(title, author);
-      byId.set(identifier, key);
-      for (const k of cores) if (!byCore.has(k)) byCore.set(k, key);
-      const entry = pool.get(key);
-      const hit = { seed: r.seed, list: r.name, rank, primary: r.primary };
-      if (!entry) { pool.set(key, { track, hits: [hit] }); return; }
-      entry.hits.push(hit);
-      // Prefer a version that plays directly (YouTube Music, YouTube) over a mirrored one.
-      if ((SOURCE_RANK[track.info.sourceName] ?? 9) < (SOURCE_RANK[entry.track.info.sourceName] ?? 9)) entry.track = track;
-    });
-  }
+  const maxLength = lengthLimitFor(seeds, opts.maxLengthMs);
+  const buildPool = (skip: Set<string> | undefined) => {
+    const pool = new Map<string, { track: Track; hits: Hit[] }>();
+    const byId = new Map<string, string>();
+    const byCore = new Map<string, string>();
+    for (const r of results) {
+      r.tracks.forEach((track, rank) => {
+        const { title, author, uri, identifier } = track.info;
+        if (!uri || track.info.isStream || !withinLength(track.info.length, maxLength)) return;
+        const keys = playedKeys(title, author, uri);
+        if (keys.some(k => played.has(k) || seedKeys.has(k) || !!skip?.has(k))) return;
+        // Same song from another uploader ("... - 08. Deceiver (Re-Master)") joins the first one's entry.
+        const cores = keys.filter(k => k.startsWith('core:'));
+        const key = byId.get(identifier) ?? cores.map(k => byCore.get(k)).find(Boolean) ?? songKey(title, author);
+        byId.set(identifier, key);
+        for (const k of cores) if (!byCore.has(k)) byCore.set(k, key);
+        const entry = pool.get(key);
+        const hit = { seed: r.seed, list: r.name, rank, primary: r.primary };
+        if (!entry) { pool.set(key, { track, hits: [hit] }); return; }
+        entry.hits.push(hit);
+        // Prefer a version that plays directly (YouTube Music, YouTube) over a mirrored one.
+        if ((SOURCE_RANK[track.info.sourceName] ?? 9) < (SOURCE_RANK[entry.track.info.sourceName] ?? 9)) entry.track = track;
+      });
+    }
+    return pool;
+  };
 
-  const scored = [...pool.values()]
+  // Settings on top of the score: style nudges, and a small lift for the seeds' language.
+  const known = style === 'discover' ? knownArtists(seeds, [...played, ...(recent ?? [])]) : new Set<string>();
+  const lang = opts.sameLanguage ? seedLanguage(seeds) : null;
+  const scoreAll = (pool: ReturnType<typeof buildPool>): Choice[] => [...pool.values()]
     .map(c => ({ track: c.track, ...scoreCandidate(c.track, c.hits, seeds, avoid) }))
     .filter(c => c.score > -1)
+    .map(c => {
+      const fit = lang ? languageFit(c.track, lang) : undefined;
+      return { ...c, lang: fit, score: c.score + styleBonus(c.track, seeds, style, known) + (fit === 'match' ? W_LANG : 0) };
+    })
     .sort((a, b) => b.score - a.score);
-  let chosen = diversify(scored.filter(c => c.score >= PASS_SCORE), count);
-  let mode = 'ok';
-  if (!chosen.length) {
-    // Nothing convincing: songs at least related to a seed, else the single best
-    // one with a low bar. Autoplay's job is to keep the music going.
-    chosen = diversify(scored.filter(c => c.related && c.score >= LOW_SCORE), count);
-    mode = 'related';
-    if (!chosen.length) { chosen = scored.filter(c => c.score >= LOW_SCORE).slice(0, 1); mode = 'lowbar'; }
+  let scored = scoreAll(buildPool(recent));
+  let { chosen, mode } = chooseWithLanguage(scored, count, styleCaps(style), !!lang);
+  // No repeats is given up last (after language): a song from the no-repeat
+  // window beats silence. Songs of this session (`played`) still never come back.
+  if (!chosen.length && recent?.size) {
+    scored = scoreAll(buildPool(undefined));
+    ({ chosen, mode } = chooseWithLanguage(scored, count, styleCaps(style), !!lang));
+    if (chosen.length) mode += '+repeat';
   }
   const picks = chosen.map(c => ({ track: c.track, seed: seeds[c.seed]!.track, score: Number(c.score.toFixed(3)) }));
 
   const short = (text: string) => (text.length > 40 ? `${text.slice(0, 39)}…` : text);
+  const settings = [style && style !== 'mix' ? style : '', opts.maxLengthMs ? `max ${maxLength ? `${Math.round(maxLength / 60_000)}m` : 'off (long seed)'}` : '',
+    recent?.size ? `recent ${recent.size}` : '', opts.sameLanguage ? `lang ${lang ?? '?'}` : ''].filter(Boolean).join(' ');
   console.debug(`[AUTOPLAY] seeds: ${seeds.map(s => `"${short(s.track.info.title)}"×${s.weight}`).join(' ')}`
     + ` | sources: ${results.map(r => `${r.seed}:${r.name}=${r.tracks.length}${r.note ? `(${r.note})` : ''}`).join(' ')}`
-    + ` | pool ${scored.length} | ${mode} | picks: ${picks.map(p => `"${short(p.track.info.title)}" by ${short(p.track.info.author)} ${p.score.toFixed(2)}`).join(', ') || 'none'}`);
+    + `${settings ? ` | ${settings}` : ''} | pool ${scored.length} | ${mode} | picks: ${picks.map(p => `"${short(p.track.info.title)}" by ${short(p.track.info.author)} ${p.score.toFixed(2)}`).join(', ') || 'none'}`);
   return picks;
+}
+
+// ── New picks (refresh, pure, exported for tests) ────────────
+// "New picks" swaps the queued autoplay songs for fresh ones. People's
+// songs are never touched; player.ts does the lock, the fill and the replies.
+
+/** What a refresh does with this queue: nothing to swap, only take the picks out (people's songs go first anyway), or take them out and pick again. */
+export type RefreshPlan = 'nothing' | 'trim' | 'fill';
+
+export function refreshPlan(queue: readonly { autoplay?: boolean }[]): RefreshPlan {
+  const picks = queue.some(q => q.autoplay);
+  // People's songs still queued: autoplay only fills after them, so picking now would be wasted.
+  if (queue.some(q => !q.autoplay)) return picks ? 'trim' : 'nothing';
+  return 'fill';
+}
+
+/** The queue without autoplay's picks, and the picks in their order (to put back if nothing new is found). */
+export function splitAutoplay<T extends { autoplay?: boolean }>(queue: readonly T[]): { kept: T[]; removed: T[] } {
+  return { kept: queue.filter(q => !q.autoplay), removed: queue.filter(q => q.autoplay) };
+}
+
+/** Nothing new found: the old picks go back after whatever is queued now (songs people added meanwhile stay first). */
+export function restorePicks<T>(queue: readonly T[], removed: readonly T[]): T[] {
+  return [...queue, ...removed];
+}
+
+/** What refreshAutoplay knows before it starts (see refreshRefusal). */
+export interface RefreshCheck {
+  active: boolean;   // autoplay on, not stopped, no loop, the bot in voice
+  stopAfter: number; // the setting (0 = never)
+  run: number;       // autoplay songs started in a row (state.autoplayRun)
+  busy: boolean;     // a refresh is running, or (idle) playNext is still picking
+  wait: number;      // cooldown seconds left
+  plan: RefreshPlan;
+}
+export type RefreshRefusal = 'off' | 'busy' | 'cooldown' | 'nothing';
+
+/**
+ * Why a refresh can't run now, or null when it can. Off first: "stop after"
+ * reached can't pick anything, so it must not cost the cooldown either.
+ */
+export function refreshRefusal(c: RefreshCheck): RefreshRefusal | null {
+  if (!c.active || (c.stopAfter > 0 && c.stopAfter - c.run <= 0)) return 'off';
+  if (c.busy) return 'busy';
+  if (c.wait) return 'cooldown';
+  return c.plan === 'nothing' ? 'nothing' : null;
+}
+
+/** Whole seconds (at least 1) until a refresh may run again, 0 when it may run now. */
+export function refreshWait(last: number | undefined, now: number, cooldownMs: number): number {
+  if (last === undefined || now - last >= cooldownMs) return 0;
+  return Math.max(1, Math.ceil((cooldownMs - (now - last)) / 1000));
+}
+
+// ── Recently played (no-repeat window) ───────────────────────
+
+const RECENT_CACHE_MS = 60_000;
+const RECENT_DB_MAX = 2000;
+const RECENT_ARTISTS_MAX = 500;
+const recentCache = new Map<string, { hours: number; at: number; keys: Set<string> }>();
+
+/**
+ * Pure. Start of the no-repeat window: `hours` back from `now`, but never
+ * before the server's history reset (`clearedAt`, ISO time): plays from before
+ * it stay in the table for the stats, yet the server asked to forget them.
+ */
+export function noRepeatSince(now: number, hours: number, clearedAt?: string | null): number {
+  const since = now - hours * 3_600_000;
+  const cleared = clearedAt ? Date.parse(clearedAt) : Number.NaN;
+  return Number.isFinite(cleared) ? Math.max(since, cleared) : since;
+}
+
+/**
+ * Keys (playedKeys) of every song this server played in the last `hours`,
+ * from the play history. The in-memory history covers it unless all of its
+ * newest 200 plays are inside the window; then the plays table is asked.
+ * Also an `artist:<key>` entry per artist heard in that window (the plays
+ * table keeps the author; the in-memory history doesn't), so the discover
+ * style knows who played lately. Cached per server for a minute; never throws
+ * (empty set on error).
+ */
+export async function recentKeys(guildId: string, hours: number): Promise<Set<string>> {
+  try {
+    if (!(hours > 0)) return new Set();
+    const now = Date.now();
+    const cached = recentCache.get(guildId);
+    if (cached && cached.hours === hours && now - cached.at < RECENT_CACHE_MS) return cached.keys;
+    const since = noRepeatSince(now, hours, getConfig('historyCleared')?.[guildId]);
+    const { entries } = getHistoryPage(guildId, 1, HISTORY_MAX);
+    let rows: { title: string; url: string | null }[] = entries.filter(e => Date.parse(e.ts) >= since);
+    if (entries.length >= HISTORY_MAX && rows.length === entries.length) {
+      rows = await db.query<{ title: string; url: string | null }[]>(
+        'SELECT title, url FROM plays WHERE guild_id = ? AND played_at >= ? ORDER BY played_at DESC LIMIT ?',
+        [guildId, new Date(since), RECENT_DB_MAX]
+      ).catch(() => rows);
+    }
+    // History keeps titles only (no artist), like the played set autoplayFill builds.
+    const keys = new Set(rows.flatMap(r => playedKeys(r.title, '', r.url)));
+    if (rows.length) {
+      const authors = await db.query<{ author: string | null }[]>(
+        'SELECT DISTINCT author FROM plays WHERE guild_id = ? AND played_at >= ? AND author IS NOT NULL LIMIT ?',
+        [guildId, new Date(since), RECENT_ARTISTS_MAX]
+      ).catch(() => []);
+      for (const { author } of authors) for (const a of artistKeys(author ?? '')) keys.add(`${ARTIST_KEY}${a}`);
+    }
+    // Drop servers whose entry ran out, so the cache only holds servers using autoplay right now.
+    for (const [id, entry] of recentCache) if (now - entry.at >= RECENT_CACHE_MS) recentCache.delete(id);
+    recentCache.set(guildId, { hours, at: now, keys });
+    return keys;
+  } catch {
+    return new Set();
+  }
 }

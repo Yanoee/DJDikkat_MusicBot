@@ -8,7 +8,7 @@
 import type { Track } from 'shoukaku';
 import type { Locale } from '../i18n/index.ts';
 import { config } from '../config.ts';
-import { createSpotifyClient } from './spotify.ts';
+import { createSpotifyClient, sharedSpotifyBlock } from './spotify.ts';
 import { fold, matchScore } from './search.ts';
 import { cleanTitle } from './autoplay.ts';
 
@@ -59,7 +59,8 @@ const PARTIAL_TTL = 3_600_000;     // a source failed but another gave facts
 const CACHE_MAX = 500;
 const WIKI_COOLDOWN = 60_000;      // after a 429 Wikipedia is left alone this long
 const MATCH_MIN = 0.7;             // Spotify hit must really be the song (search.ts matchScore)
-const USER_AGENT = 'DJDIKKAT-Bot/6 (music bot trivia)';
+// Wikimedia asks API clients for a way to reach them: the bot's public site.
+const userAgent = () => `DJDIKKAT-Bot/6 (${config.publicUrl ? `${config.publicUrl}; ` : ''}music bot trivia)`;
 
 // ── Text helpers (pure, exported for tests) ──────────────────
 
@@ -434,16 +435,37 @@ export interface TriviaDeps {
   totalTimeout: number;
 }
 
-interface Entry { facts: Fact[]; expires: number; next: number }
+/** `artist`: who really sings it (a Spotify match or a Wikipedia song page), null = not sure. */
+interface Entry { facts: Fact[]; artist: string | null; expires: number; next: number }
+interface SpotifyHit { facts: Fact[]; artist: string | null }
+const NO_HIT: SpotifyHit = { facts: [], artist: null };
 
-/** A Spotify client of its own: fast (3 s, no retry waits) so trivia never holds up the radio. */
+// Title-only Spotify match (an upload whose title / channel doesn't name the artist):
+// the exact title AND the same length to within this, and only one artist among such hits.
+const SAME_LENGTH_MS = 1500;
+
+/** A Spotify track's artists as one name ("A, B" → said "A and B"); first two only. */
+const spotifyArtist = (item: SpotifyFullTrack): string | null =>
+  (item.artists ?? []).map(a => a.name?.trim() ?? '').filter(Boolean).slice(0, 2).join(', ') || null;
+
+/** The singer a Wikipedia song page confirmed (released / album / composer-self facts carry it). */
+const wikiArtist = (facts: Fact[]): string | null =>
+  facts.find(f => (f.kind === 'released' || f.kind === 'album') && f.data.artist)?.data.artist
+  ?? facts.find(f => f.kind === 'composer' && f.data.artist)?.data.artist ?? null;
+
+/**
+ * A Spotify client of its own: fast (3 s, no retries, no waiting out a 429) so
+ * trivia never holds up the radio. It shares /play's rate-limit ban, so a 429
+ * on either side keeps both away until it's over.
+ */
 function defaultSpotify(): SpotifyGet | null {
   let client: ReturnType<typeof createSpotifyClient> | null = null;
   return path => {
     if (!config.spotify.clientId || !config.spotify.clientSecret) return Promise.resolve(null);
     client ??= createSpotifyClient({
       fetch: (input, init) => fetch(input, { ...init, signal: init?.signal ? AbortSignal.any([init.signal, AbortSignal.timeout(REQUEST_TIMEOUT)]) : AbortSignal.timeout(REQUEST_TIMEOUT) }),
-      sleep: () => Promise.reject(new Error('no retry waits for trivia'))
+      retry: false,
+      block: sharedSpotifyBlock
     });
     return client.get(path);
   };
@@ -458,7 +480,8 @@ export function createTrivia(overrides: Partial<TriviaDeps> = {}) {
   const cache = new Map<string, Entry>();
   const pending = new Map<string, Promise<Entry>>();
   let wikiBlockedUntil = 0;
-  let lastKind: FactKind | null = null;
+  // The kind of fact each server heard last, so one server's trivia doesn't steer another's rotation.
+  const lastKind = new Map<string, FactKind>();
 
   const remember = (key: string, entry: Entry) => {
     cache.delete(key);
@@ -474,7 +497,7 @@ export function createTrivia(overrides: Partial<TriviaDeps> = {}) {
       exintro: '1', explaintext: '1', exsentences: '3', exlimit: 'max', ppprop: 'disambiguation', ...params
     });
     const res = await deps.fetch(`https://${lang}.wikipedia.org/w/api.php?${qs}`, {
-      headers: { 'User-Agent': USER_AGENT, 'Api-User-Agent': USER_AGENT, Accept: 'application/json' },
+      headers: { 'User-Agent': userAgent(), 'Api-User-Agent': userAgent(), Accept: 'application/json' },
       signal: AbortSignal.any([signal, AbortSignal.timeout(deps.requestTimeout)])
     });
     if (res.status === 429) {
@@ -535,8 +558,29 @@ export function createTrivia(overrides: Partial<TriviaDeps> = {}) {
   }
 
   /** Facts from Spotify for the best-matching track (score ≥ 0.7). */
-  async function fromSpotify(track: TriviaTrack, parsed: ParsedTrack): Promise<Fact[]> {
-    if (!deps.spotify) return [];
+  /**
+   * An upload that doesn't name its artist ("Comfortably Numb" on a fan
+   * channel): a Spotify track with exactly this title and the same length
+   * (±1.5 s). Two different artists with such a track = not sure, nothing.
+   * A one-word title ("Marooned", "Home") is too common for that alone: its
+   * artist must also show up in the upload (`upload`: channel + title).
+   */
+  async function byTitleAndLength(song: string, lengthMs: number, upload: string): Promise<SpotifyFullTrack | null> {
+    if (!deps.spotify || !song || !(lengthMs > 0)) return null;
+    const oneWord = !textKey(song).includes(' ');
+    const res = await deps.spotify(`/search?type=track&limit=10&q=${encodeURIComponent(`track:${song}`)}`) as { tracks?: { items?: (SpotifyFullTrack | null)[] } } | null;
+    const hits = (res?.tracks?.items ?? []).filter((cand): cand is SpotifyFullTrack => !!cand?.name && !!cand.artists?.[0]?.name
+      && Math.abs((cand.duration_ms ?? 0) - lengthMs) <= SAME_LENGTH_MS
+      && textKey(cleanTitle(cand.name, cand.artists[0].name)) === textKey(song));
+    const artists = new Set(hits.map(h => textKey(h.artists![0]!.name!)));
+    if (artists.size !== 1) return null;
+    const hit = hits[0]!;
+    if (oneWord && !(hit.artists ?? []).some(a => !!a.name && mentions(upload, a.name))) return null;
+    return hit;
+  }
+
+  async function fromSpotify(track: TriviaTrack, parsed: ParsedTrack): Promise<SpotifyHit> {
+    if (!deps.spotify) return NO_HIT;
     const { info } = track;
     let item: SpotifyFullTrack | null = null;
     if (info.sourceName === 'spotify' && /^[A-Za-z0-9]{10,40}$/.test(info.identifier)) {
@@ -544,26 +588,32 @@ export function createTrivia(overrides: Partial<TriviaDeps> = {}) {
     } else {
       const song = parsed.songs[0];
       const artist = parsed.artists[0];
-      if (!song || !artist) return [];
-      const res = await deps.spotify(`/search?type=track&limit=5&q=${encodeURIComponent(`${song} ${artist}`)}`) as { tracks?: { items?: (SpotifyFullTrack | null)[] } } | null;
-      let best = 0;
-      for (const cand of res?.tracks?.items ?? []) {
-        if (!cand?.name) continue;
-        for (const title of parsed.songs) for (const a of parsed.artists) {
-          const score = matchScore({ title, artist: a, durationMs: info.length || undefined }, asTrack(cand));
-          if (score > best) { best = score; item = cand; }
+      if (!song) return NO_HIT;
+      if (artist) {
+        const res = await deps.spotify(`/search?type=track&limit=5&q=${encodeURIComponent(`${song} ${artist}`)}`) as { tracks?: { items?: (SpotifyFullTrack | null)[] } } | null;
+        let best = 0;
+        for (const cand of res?.tracks?.items ?? []) {
+          if (!cand?.name) continue;
+          for (const title of parsed.songs) for (const a of parsed.artists) {
+            const score = matchScore({ title, artist: a, durationMs: info.length || undefined }, asTrack(cand));
+            if (score > best) { best = score; item = cand; }
+          }
         }
+        if (best < MATCH_MIN) item = null;
       }
-      if (best < MATCH_MIN) item = null;
+      // The title doesn't say who sings it ("Marooned" on a fan channel): exact title + same length.
+      // A title that names an artist Spotify doesn't agree with stays unsure ("Dua Lipa - Levitating" ≠ Kygo's).
+      const titleNamesArtist = parsed.songs.length > 1 || parsed.artists.some(a => mentions(info.title ?? '', a));
+      if (!item && !titleNamesArtist && !info.isStream) item = await byTitleAndLength(song, info.length, `${info.author ?? ''} ${info.title ?? ''}`);
     }
-    if (!item) return [];
+    if (!item) return NO_HIT;
     const artistId = item.artists?.[0]?.id;
     let genres: string[] = [];
     if (artistId && /^[A-Za-z0-9]{10,40}$/.test(artistId)) {
       const artist = await deps.spotify(`/artists/${artistId}`).catch(() => null) as { genres?: string[] } | null;
       genres = Array.isArray(artist?.genres) ? artist.genres.filter(g => typeof g === 'string') : [];
     }
-    return spotifyFacts(item, genres);
+    return { facts: spotifyFacts(item, genres), artist: spotifyArtist(item) };
   }
 
   async function collect(track: TriviaTrack, locale: Locale): Promise<Entry> {
@@ -573,8 +623,8 @@ export function createTrivia(overrides: Partial<TriviaDeps> = {}) {
     let failed = false;
     try {
       // Spotify runs beside Wikipedia; whatever it hasn't answered by the deadline is left out.
-      const deadline = new Promise<Fact[]>(done => ctl.signal.addEventListener('abort', () => { failed = true; done([]); }, { once: true }));
-      const spotify = Promise.race([fromSpotify(track, parsed).catch(() => { failed = true; return [] as Fact[]; }), deadline]);
+      const deadline = new Promise<SpotifyHit>(done => ctl.signal.addEventListener('abort', () => { failed = true; done(NO_HIT); }, { once: true }));
+      const spotify = Promise.race([fromSpotify(track, parsed).catch(() => { failed = true; return NO_HIT; }), deadline]);
       // Turkish servers: tr.wikipedia first; English pages fill what it doesn't know.
       const langs = locale === 'tr' ? ['tr', 'en'] : ['en'];
       const wiki: Fact[] = [];
@@ -585,10 +635,12 @@ export function createTrivia(overrides: Partial<TriviaDeps> = {}) {
         for (const f of got.facts) if (!wiki.some(w => w.kind === f.kind)) wiki.push(f);
         if (wiki.some(f => f.kind === 'released' || f.kind === 'album' || f.kind === 'soundtrack') && wiki.some(f => f.kind === 'origin')) break;
       }
-      const facts = mergeFacts(wiki, await spotify);
+      const hit = await spotify;
+      const facts = mergeFacts(wiki, hit.facts);
+      const artist = hit.artist ?? wikiArtist(wiki);
       // A source that didn't answer may know more next time: nothing found → retry soon, some facts → in an hour.
-      const ttl = !failed ? CACHE_TTL : facts.length ? PARTIAL_TTL : RETRY_TTL;
-      return { facts, expires: deps.now() + ttl, next: 0 };
+      const ttl = !failed ? CACHE_TTL : facts.length || artist ? PARTIAL_TTL : RETRY_TTL;
+      return { facts, artist, expires: deps.now() + ttl, next: 0 };
     } finally {
       clearTimeout(timer);
     }
@@ -599,42 +651,67 @@ export function createTrivia(overrides: Partial<TriviaDeps> = {}) {
    * stream, a timeout). Never throws; at most ~5 s; cached a day per song.
    * Each call on the same song gives the next kind of fact.
    */
-  async function getFact(track: TriviaTrack, locale: Locale): Promise<Fact | null> {
+  /** The song's cached lookup, or a fresh one (waiting at most `waitMs`); null when it isn't ready in time. */
+  async function entryFor(track: TriviaTrack, locale: Locale, waitMs: number): Promise<Entry | null> {
+    const { info } = track;
+    if (!info || info.isStream || !info.title) return null;
+    const key = `${locale}:${info.sourceName ?? ''}:${info.identifier || `${info.author}|${info.title}`}`;
+    const entry = cache.get(key);
+    if (entry && entry.expires > deps.now()) return entry;
+    let job = pending.get(key);
+    if (!job) {
+      // Cached even when this caller gave up waiting: the next play of the song has it ready.
+      job = collect(track, locale)
+        .then(got => { remember(key, got); return got; })
+        .finally(() => pending.delete(key));
+      pending.set(key, job);
+    }
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const late = new Promise<null>(done => { timer = setTimeout(() => done(null), waitMs); });
+    return Promise.race([job, late]).finally(() => clearTimeout(timer));
+  }
+
+  /**
+   * Who really sings this song (Spotify / a Wikipedia song page agree it's
+   * this song), or null: not sure, too slow (`waitMs`), a live stream. Never
+   * throws. Shares the cache with getFact.
+   */
+  async function getArtist(track: TriviaTrack, locale: Locale, waitMs = deps.totalTimeout + 250): Promise<string | null> {
     try {
-      const { info } = track;
-      if (!info || info.isStream || !info.title) return null;
-      const key = `${locale}:${info.sourceName ?? ''}:${info.identifier || `${info.author}|${info.title}`}`;
-      let entry = cache.get(key);
-      if (!entry || entry.expires <= deps.now()) {
-        let job = pending.get(key);
-        if (!job) {
-          // Cached even when this caller gave up waiting: the next play of the song has it ready.
-          job = collect(track, locale)
-            .then(got => { remember(key, got); return got; })
-            .finally(() => pending.delete(key));
-          pending.set(key, job);
-        }
-        let timer: ReturnType<typeof setTimeout> | undefined;
-        const late = new Promise<null>(done => { timer = setTimeout(() => done(null), deps.totalTimeout + 250); });
-        const got = await Promise.race([job, late]).finally(() => clearTimeout(timer));
-        if (!got) return null;
-        entry = got;
-      }
-      const { fact, next } = rotate(entry.facts, entry.next, lastKind);
+      return (await entryFor(track, locale, waitMs))?.artist ?? null;
+    } catch {
+      return null;
+    }
+  }
+
+  async function getFact(track: TriviaTrack, locale: Locale, guildId = ''): Promise<Fact | null> {
+    try {
+      const entry = await entryFor(track, locale, deps.totalTimeout + 250);
+      if (!entry) return null;
+      const { fact, next } = rotate(entry.facts, entry.next, lastKind.get(guildId) ?? null);
       entry.next = next;
-      if (fact) lastKind = fact.kind;
+      if (fact) {
+        lastKind.delete(guildId); // re-inserted last: the Map's order is the eviction order
+        lastKind.set(guildId, fact.kind);
+        while (lastKind.size > CACHE_MAX) lastKind.delete(lastKind.keys().next().value!);
+      }
       return fact ? { kind: fact.kind, data: { ...fact.data } } : null;
     } catch {
       return null;
     }
   }
 
-  return { getFact, cacheSize: () => cache.size };
+  return { getFact, getArtist, cacheSize: () => cache.size };
 }
 
 const shared = createTrivia();
 
-/** A checkable fact about the song for the radio host, or null. Never throws. */
-export function getFact(track: TriviaTrack, locale: Locale): Promise<Fact | null> {
-  return shared.getFact(track, locale);
+/** The confirmed artist of a song for the radio host, or null when not sure. Never throws. */
+export function getArtist(track: TriviaTrack, locale: Locale, waitMs?: number): Promise<string | null> {
+  return shared.getArtist(track, locale, waitMs);
+}
+
+/** A checkable fact about the song for the radio host, or null. Never throws. `guildId`: whose rotation it is. */
+export function getFact(track: TriviaTrack, locale: Locale, guildId?: string): Promise<Fact | null> {
+  return shared.getFact(track, locale, guildId);
 }

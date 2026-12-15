@@ -8,14 +8,14 @@
  ************************************************************/
 import { MessageFlags } from 'discord.js';
 import type { AutocompleteInteraction, SlashCommandStringOption } from 'discord.js';
-import { getState, enqueueRequested } from '../music/state.ts';
+import { getState, peekState, enqueueRequested } from '../music/state.ts';
 import { ensurePlayer, playNext, resolveLinks } from '../music/player.ts';
 import { upsertController } from '../ui/player-card.ts';
 import { addToPlaylist, findPlaylist, listPlaylists } from '../services/playlists.ts';
 import { localizations, t } from '../i18n/index.ts';
 import type { MessageKey } from '../i18n/index.ts';
 import type { QueueTrack } from '../lib/types.ts';
-import { MAX_QUEUE, edit, requester, say, slash } from './shared.ts';
+import { MAX_QUEUE, edit, playlistAddDenial, requester, say, slash } from './shared.ts';
 import type { Command } from './shared.ts';
 import { syncNextTrack } from '../music/transitions.ts';
 
@@ -55,6 +55,9 @@ export const playlist: Command = {
     if (!found) return say(interaction, 'playlist.not_found');
 
     if (interaction.options.getSubcommand() === 'add') {
+      // Changing a playlist follows the website's rule (web panel access, DJ level or more).
+      const denied = playlistAddDenial(interaction.member, interaction.channelId);
+      if (denied) return say(interaction, denied.key, denied.vars);
       if (!state.current) return say(interaction, 'common.nothing_playing');
       const result = await addToPlaylist(guildId, found.id, interaction.user.id, state.current);
       return say(interaction, `playlist.${result}`, { name: found.name, max: 200 });
@@ -76,13 +79,17 @@ export const playlist: Command = {
     }
     const tracks = await resolveLinks(interaction.client, uris.slice(0, room));
     if (!tracks.length) return edit(interaction, 'play.no_results');
-    const added = tracks.slice(0, MAX_QUEUE - state.queue.length);
+    // The lookups took a while: the bot may be leaving, and the queue may have filled up.
+    if (peekState(guildId) !== state || state.disconnecting) return edit(interaction, 'voice.leaving');
+    const added = tracks.slice(0, Math.max(0, MAX_QUEUE - state.queue.length));
+    if (!added.length) return edit(interaction, 'common.queue_full', { max: MAX_QUEUE });
     enqueueRequested(state, added.map((track): QueueTrack => ({ ...track, ...requester(interaction) })));
     if (state.current) {
       void syncNextTrack(guildId); // the queue may have a new next song: crossfade into it
       await upsertController(guildId, state);
     }
-    await edit(interaction, 'playlist.queued', { count: added.length, name: found.name });
+    // The songs start even when Discord doesn't take the answer.
+    await edit(interaction, 'playlist.queued', { count: added.length, name: found.name }).catch(() => {});
     if (!state.current) await playNext(guildId);
   }
 };

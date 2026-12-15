@@ -98,6 +98,15 @@ const TRACKING_PARAMS = ['si', 'feature', 'pp', 'ab_channel', 'utm_source', 'utm
 const unwrap = (input: string) => input.trim().replace(/^<(\S+)>$/, '$1');
 
 /**
+ * An IP literal or a local name. URL already turned every IPv4 spelling
+ * ("0x7f.1", "2130706433") into dotted form and keeps IPv6 in brackets.
+ */
+function isPrivateHost(hostname: string): boolean {
+  const host = hostname.toLowerCase().replace(/\.$/, '');
+  return host.startsWith('[') || /^\d{1,3}(?:\.\d{1,3}){3}$/.test(host) || host === 'localhost' || host.endsWith('.localhost');
+}
+
+/**
  * Returns a cleaned-up URL if the input is a link (with or without https://),
  * otherwise null. YouTube links to a video play that video only: the list /
  * mix it was opened from is dropped, so a Mix link doesn't queue 25 songs and
@@ -118,7 +127,12 @@ export function normalizeLink(input: string): string | null {
   try { url = new URL(text); } catch { return null; }
 
   if (url.protocol !== 'https:' && url.protocol !== 'http:') return null;
-  for (const p of TRACKING_PARAMS) url.searchParams.delete(p);
+  // NodeLink fetches some links itself: only plain public addresses, never one
+  // with a login, an odd port, a bare IP or this machine (its own API included).
+  if (url.username || url.password || url.port || isPrivateHost(url.hostname)) return null;
+  // Touching searchParams rewrites the whole query ("%20" → "+", "&x" → "&x="),
+  // which some sites read differently: only when there is something to drop.
+  for (const p of TRACKING_PARAMS) if (url.searchParams.has(p)) url.searchParams.delete(p);
   url.hash = '';
   // "soundcloud.com/artist/song/" doesn't match NodeLink's link patterns; without the slash it does.
   if (url.pathname.length > 1) url.pathname = url.pathname.replace(/\/+$/, '');
@@ -169,6 +183,8 @@ export async function playlistLink(input: string): Promise<PlaylistLink> {
   try { url = new URL(code ? link! : /^https?:\/\//i.test(text) ? text : `https://${text}`); } catch { return { error: 'import_failed' }; }
 
   if (SHORT_HOSTS.has(url.hostname.toLowerCase())) {
+    // Typed or pasted as http://: the same short link over https (followShortLink only does https).
+    if (url.protocol === 'http:') url.protocol = 'https:';
     // Hop by hop, never off these hosts: a redirect can't send the server to an internal or arbitrary address.
     const target = await followShortLink(url, SHORT_HOSTS, SHORT_TARGETS);
     if (!target) return { error: 'import_failed' };
@@ -384,14 +400,25 @@ export function matchScore(spec: { title: string; artist?: string; durationMs?: 
   return Math.max(0, Math.min(1, score));
 }
 
-export function tracksOf(res: LavalinkResponse | undefined): Track[] {
-  if (!res) return [];
+/** A track we can queue: NodeLink's answer is data from the network, so shapes are checked, not trusted. */
+const isTrack = (t: unknown): t is Track =>
+  !!t && typeof t === 'object' && typeof (t as Track).encoded === 'string' && !!(t as Track).info && typeof (t as Track).info === 'object';
+
+export function tracksOf(res: LavalinkResponse | undefined | null): Track[] {
+  if (!res || typeof res !== 'object') return [];
+  const data = (res as { data?: unknown }).data as Record<string, unknown> | unknown[] | null | undefined;
   switch (res.loadType) {
-    case LoadType.TRACK:    return [res.data];
-    case LoadType.SEARCH:   return res.data;
-    // A playlist link that points at a track starts there, not at track 1.
-    case LoadType.PLAYLIST: return res.data.tracks.slice(Math.max(0, res.data.info.selectedTrack));
-    default:                return [];
+    case LoadType.TRACK:  return isTrack(data) ? [data] : [];
+    case LoadType.SEARCH: return Array.isArray(data) ? data.filter(isTrack) : [];
+    case LoadType.PLAYLIST: {
+      const list = data && !Array.isArray(data) ? data.tracks : null;
+      if (!Array.isArray(list)) return [];
+      // A playlist link that points at a track starts there, not at track 1 (a missing or out-of-range index: track 1).
+      const selected = Number((data as { info?: { selectedTrack?: unknown } }).info?.selectedTrack);
+      const start = Number.isInteger(selected) && selected > 0 && selected < list.length ? selected : 0;
+      return list.slice(start).filter(isTrack);
+    }
+    default: return [];
   }
 }
 
@@ -491,8 +518,13 @@ async function searchSpotify(resolve: Resolver, url: string, room: number, guild
   return tracks;
 }
 
+// A link NodeLink can't load in this long won't load: /play answers instead of waiting out Shoukaku's minute.
+const LINK_TIMEOUT_MS = 12_000;
+const TIMED_OUT = Symbol('timed out');
+
 async function loadLink(resolve: Resolver, url: string): Promise<Track[]> {
-  const res = await resolve(url);
+  const res = await within<LavalinkResponse | undefined | typeof TIMED_OUT>(resolve(url), LINK_TIMEOUT_MS, TIMED_OUT);
+  if (res === TIMED_OUT) throw new UserError('search.link_slow');
   // A bare identifier NodeLink doesn't recognise is searched as text — for a
   // link that would play something random, so treat it as unsupported.
   if (!res || res.loadType === LoadType.SEARCH) throw new UserError('search.link_unsupported');

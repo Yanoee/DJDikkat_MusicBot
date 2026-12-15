@@ -11,13 +11,13 @@ import { commandsByName } from '../commands/index.ts';
 import { canControlPlayback, ephemeral, say, userLocale } from '../commands/shared.ts';
 import { filterCooldown, setFilter } from '../music/player.ts';
 import { isFilter } from '../music/filters.ts';
-import { handleButton } from '../components/buttons.ts';
+import { handleButton, handlePlaylistPick } from '../components/buttons.ts';
+import { homeVote, listenOnly } from '../music/home.ts';
 import { checkCooldown } from '../music/state.ts';
 import { setGuildSettings } from '../services/memory.ts';
 import { maintenanceBlocks, maintenanceMessage } from '../services/config-store.ts';
 import { sendAnnouncement } from '../services/announcement.ts';
 import { PERM_KEYS, denial } from '../services/access.ts';
-import { addToPlaylist } from '../services/playlists.ts';
 import { getState } from '../music/state.ts';
 import { t } from '../i18n/index.ts';
 import { buildSetupCard } from '../ui/setup-card.ts';
@@ -36,6 +36,26 @@ async function route(interaction: Interaction): Promise<void> {
   if (interaction.isAutocomplete()) {
     const command = commandsByName.get(interaction.commandName);
     await command?.autocomplete?.(interaction).catch(err => console.debug(`[SUGGEST] failed: ${errMsg(err)}`));
+    return;
+  }
+  // The room's own buttons are for every listener, so they come before the listen-only check.
+  const press = interaction.isButton() ? /^home:(like|skip):(\d{1,12})$/.exec(interaction.customId) : null;
+  if (press && interaction.isButton() && interaction.inCachedGuild()) {
+    try {
+      await interaction.deferReply({ flags: MessageFlags.Ephemeral });
+      const vote = await homeVote(interaction.guildId, interaction.user.id, press[1] as 'like' | 'skip', Number(press[2]));
+      const locale = userLocale(interaction);
+      await interaction.editReply(vote.result === 'maintenance'
+        ? maintenanceMessage(locale)
+        : t(locale, `home.vote.${vote.result}`, 'skips' in vote ? { count: vote.skips, needed: vote.needed } : undefined));
+    } catch (err) {
+      logError(err, { guildId: interaction.guildId, during: 'home vote' });
+    }
+    return;
+  }
+  // The home server's player is listen-only for members: they request songs by pasting a link in its chat.
+  if (interaction.isMessageComponent() && listenOnly(interaction.guildId, interaction.user.id, interaction.memberPermissions)) {
+    await say(interaction, 'home.listen_only').catch(() => {});
     return;
   }
   if (interaction.isStringSelectMenu() && interaction.customId.startsWith('djmode:lang:')) {
@@ -72,20 +92,8 @@ async function route(interaction: Interaction): Promise<void> {
     return;
   }
   if (interaction.isStringSelectMenu() && interaction.customId.startsWith('pladd:') && interaction.inCachedGuild()) {
-    // Queue view's "Add to playlist" picker: the song playing now goes into the chosen playlist.
-    const locale = userLocale(interaction);
-    const denied = denial(interaction.member, 'playlist', null);
-    const current = getState(interaction.guildId).current;
-    const name = interaction.component.options.find(o => o.value === interaction.values[0])?.label ?? '';
-    let text: string;
-    if (denied) text = t(locale, denied.key, denied.vars);
-    else if (!current) text = t(locale, 'common.nothing_playing');
-    else {
-      const result = await addToPlaylist(interaction.guildId, Number(interaction.values[0]), interaction.user.id, current).catch(() => 'missing' as const);
-      text = t(locale, `playlist.${result}`, { name, max: 200 });
-    }
-    await interaction.update({ content: text, components: [] }).catch(err => console.debug(`[PLAYLIST] picker update failed: ${errMsg(err)}`));
-    return;
+    // Queue view's "Add to playlist" picker: the song it was opened for, same DJ rule as /playlist add.
+    return void await handlePlaylistPick(interaction);
   }
   if (interaction.isStringSelectMenu() && interaction.customId.startsWith('fx:') && interaction.inCachedGuild()) {
     // Player card's effect picker: same rules as /filter.
@@ -146,7 +154,8 @@ async function route(interaction: Interaction): Promise<void> {
     setGuildSettings(interaction.guildId, { defaultTextChannelId: interaction.channelId, lastCommandTime: new Date().toISOString() });
     // The weekly announcement goes out after the command is handled (see
     // finally) so it never eats into Discord's 3s acknowledgement window.
-    announce = true;
+    // Not after /donate: that user is already looking at the addresses.
+    announce = interaction.commandName !== 'donate';
     await commandsByName.get(interaction.commandName)?.execute(interaction);
   } catch (err) {
     if (err instanceof UserError) {

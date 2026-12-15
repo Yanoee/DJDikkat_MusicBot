@@ -8,6 +8,10 @@
  * hands it the same session id, so songs keep playing while
  * the bot is away; restorePlayback() then takes each server
  * back over, or starts its song again where it was.
+ * A save never replaces a good one with an emptier picture:
+ * nothing is written before the startup restore is done, nor
+ * while NodeLink is away (servers then wait in voice and the
+ * save from the moment it dropped is the one that counts).
  * Author: Yanoee
  ************************************************************/
 import { Node } from 'shoukaku';
@@ -15,7 +19,7 @@ import type { Client } from 'discord.js';
 import { getConfig, saveConfigNow, setConfig } from '../services/config-store.ts';
 import type { PlaybackSnapshot } from '../services/config-store.ts';
 import { peekState } from './state.ts';
-import { disconnectGuild, pickNode, restorePlayback, savePlayback } from './player.ts';
+import { disconnectGuild, isNodeDown, pickNode, restorePlayback, savePlayback } from './player.ts';
 import type { RemotePlayer } from './player.ts';
 import { errMsg } from '../lib/errors.ts';
 
@@ -29,6 +33,7 @@ let pendingSession: string | null = null;
 let sessionResumed = false;
 let saveTimer: NodeJS.Timeout | null = null;
 let lastSavedEmpty = false;
+let restoreDone = false; // restoreAfterRestart finished: until then the saved playback is still the one to bring back
 
 const delay = (ms: number) => new Promise<void>(resolve => setTimeout(resolve, ms));
 
@@ -68,7 +73,13 @@ async function livePositions(client: Client): Promise<Map<string, number>> {
   return out;
 }
 
+/** False while a write would replace the save that matters with a worse one (see the header). */
+export function mayOverwrite(restored: boolean, nodeDown: boolean): boolean {
+  return restored && !nodeDown;
+}
+
 function saveNow(client: Client): void {
+  if (!mayOverwrite(restoreDone, isNodeDown() || !pickNode(client))) return;
   const snap = snapshot(client, 'periodic');
   if (!snap.guilds.length && lastSavedEmpty) return; // nothing playing, already saved that
   lastSavedEmpty = !snap.guilds.length;
@@ -81,12 +92,41 @@ function startSaving(client: Client): void {
   saveTimer = setInterval(() => saveNow(client), SAVE_EVERY_MS);
 }
 
-/** On SIGTERM / SIGINT: save what's playing, for the next start. Players and voice stay up. */
-export async function saveForRestart(client: Client): Promise<number> {
+/** Shutdown only: no periodic save after the final one. */
+export function stopSaving(): void {
   if (saveTimer) clearInterval(saveTimer);
   saveTimer = null;
+}
+
+/**
+ * Saves what's playing, for the next start; players and voice stay up. Used on
+ * SIGTERM / SIGINT and by the updater (POST /prepare-restart) right before it
+ * stops the bot, so the periodic save keeps running. Returns how many servers
+ * were saved; 0 without a write while the restore is still running or
+ * NodeLink is away (the save that's there is the better one then).
+ */
+export async function saveForRestart(client: Client): Promise<number> {
+  if (!mayOverwrite(restoreDone, isNodeDown() || !pickNode(client))) {
+    console.warn(`[RESUME] not saved: ${restoreDone ? 'NodeLink is away' : 'the startup restore is still running'}, the last save stays`);
+    return 0;
+  }
   const snap = snapshot(client, 'shutdown', await livePositions(client));
   await saveConfigNow('playback', snap);
+  lastSavedEmpty = !snap.guilds.length;
+  return snap.guilds.length;
+}
+
+/**
+ * NodeLink just dropped (servers wait in voice, see player.ts nodeLost): save
+ * where every song was, before the periodic save pauses for the outage. Also
+ * runs once more before the 5-minute give-up lets those servers go.
+ */
+export async function saveNodeLoss(client: Client): Promise<number> {
+  if (!restoreDone) return 0;
+  const snap = snapshot(client, 'periodic');
+  if (!snap.guilds.length) return 0; // nothing waiting: the last save stays
+  await saveConfigNow('playback', snap);
+  lastSavedEmpty = false;
   return snap.guilds.length;
 }
 
@@ -99,8 +139,17 @@ async function dropLeftover(client: Client, guildId: string, remote: boolean): P
   }
 }
 
-/** After login: bring back what was playing before the restart, then start the periodic save. */
+/** After login: bring back what was playing before the restart, then start the periodic save (also when the restore failed). */
 export async function restoreAfterRestart(client: Client<true>): Promise<void> {
+  try {
+    await restore(client);
+  } finally {
+    restoreDone = true;
+    startSaving(client);
+  }
+}
+
+async function restore(client: Client<true>): Promise<void> {
   const snap = getConfig('playback');
   const saved = snap && Date.now() - snap.savedAt < MAX_AGE_MS ? snap.guilds : [];
   const start = Date.now();
@@ -144,5 +193,4 @@ export async function restoreAfterRestart(client: Client<true>): Promise<void> {
     const age = snap ? Math.round((Date.now() - snap.savedAt) / 1000) : 0;
     console.log(`🔁 Restart resume: session ${sessionResumed ? 'resumed' : 'new'}, ${saved.length} saved (${snap?.reason ?? 'none'}, ${age}s old) → ${counts.kept} kept playing, ${counts.restarted} restarted, ${counts.skipped} skipped, ${dropped} left over`);
   }
-  startSaving(client);
 }

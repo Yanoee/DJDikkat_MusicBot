@@ -18,6 +18,7 @@ export interface QueueTrack extends Track {
   requesterTag: string;
   autoplay?: boolean;   // picked by autoplay, not by a person
   autoplayFrom?: string; // autoplay only: title of the song it was picked for ("like X"), ≤100 chars
+  seed?: boolean;        // the home server's 24/7 seed (music/home.ts): people's songs go in front, still a normal play
 }
 
 export interface LastPlayed {

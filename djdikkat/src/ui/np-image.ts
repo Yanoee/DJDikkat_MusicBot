@@ -8,9 +8,10 @@
  * between the times. Square corners, round avatar only.
  * Author: Yanoee
  ************************************************************/
-import { createCanvas, loadImage, GlobalFonts } from '@napi-rs/canvas';
+import { createCanvas, GlobalFonts } from '@napi-rs/canvas';
 import type { Image, SKRSContext2D } from '@napi-rs/canvas';
 import { fileURLToPath } from 'node:url';
+import { decodeCapped, fetchImageBytes, shrink } from '../lib/image-fetch.ts';
 
 const font = (file: string) => fileURLToPath(new URL(`../../assets/fonts/${file}`, import.meta.url));
 GlobalFonts.registerFromPath(font('RobotoCondensed-Regular.ttf'), 'Roboto Condensed');
@@ -84,27 +85,21 @@ export function fitSlot(ctx: SKRSContext2D, template: string, title: string, max
 }
 
 // The card redraws every 15 s while playing: keep recent artwork decoded instead of refetching it.
+// Kept scaled down (the cover is drawn at 400 px, the blurred backdrop doesn't need more), so 50
+// entries stay a few MB instead of 50 full-size pictures.
 const ART_CACHE_SIZE = 50;
+const ART_CACHE_SIDE = 640;
 const artCache = new Map<string, Image>();
 
 async function fetchArt(url: string): Promise<Image> {
   const hit = artCache.get(url);
-  if (hit) return hit;
-  // The track's source names this URL (an RSS feed can point it anywhere): web hosts only, and a size cap
-  // so one huge "artwork" file can't run the bot out of memory.
-  const u = new URL(url);
-  if (!/^https?:$/.test(u.protocol) || u.hostname === 'localhost' || /^[\d.]+$|:/.test(u.hostname)) throw new Error('artwork host');
-  const res = await fetch(u, { signal: AbortSignal.timeout(ART_TIMEOUT_MS) });
-  if (!res.ok || !res.body) throw new Error(`artwork ${res.status}`);
-  if (Number(res.headers.get('content-length') ?? 0) > ART_MAX_BYTES) throw new Error('artwork too big');
-  const chunks: Uint8Array[] = [];
-  let size = 0;
-  for await (const chunk of res.body) {
-    size += chunk.length;
-    if (size > ART_MAX_BYTES) throw new Error('artwork too big');
-    chunks.push(chunk);
-  }
-  const img = await loadImage(Buffer.concat(chunks));
+  if (hit) { artCache.delete(url); artCache.set(url, hit); return hit; }
+  // The track's source names this URL (an RSS feed can point it anywhere): https on a web host only, no
+  // redirects, a byte cap while it streams and a pixel cap before decoding, so one huge "artwork" file
+  // can't run the bot out of memory.
+  const full = await decodeCapped(await fetchImageBytes(url, { timeoutMs: ART_TIMEOUT_MS, maxBytes: ART_MAX_BYTES }));
+  if (!full) throw new Error('artwork refused');
+  const img = await shrink(full, ART_CACHE_SIDE);
   artCache.set(url, img);
   if (artCache.size > ART_CACHE_SIZE) artCache.delete(artCache.keys().next().value!);
   return img;
@@ -213,7 +208,7 @@ function chip(ctx: SKRSContext2D, label: string, right: number, y: number, color
   return w;
 }
 
-export async function renderNowPlaying(np: NowPlayingImage): Promise<Buffer> {
+export async function renderNowPlaying(np: NowPlayingImage, format: 'png' | 'webp' = 'png'): Promise<Buffer> {
   const canvas = createCanvas(W, H);
   const ctx = canvas.getContext('2d');
   const color = np.accent && /^#[0-9a-f]{6}$/i.test(np.accent) ? np.accent : C.accent;
@@ -330,5 +325,5 @@ export async function renderNowPlaying(np: NowPlayingImage): Promise<Buffer> {
     ctx.fillRect(kx2, by - k / 2, k, k);
     ctx.restore();
   }
-  return canvas.encode('png');
+  return format === 'webp' ? canvas.encode('webp', 88) : canvas.encode('png');
 }

@@ -106,37 +106,65 @@ export function stopLaunch(): void {
   status.stopRequested = true;
 }
 
+/**
+ * launched_at is set only once a server's post went out, so a server without a channel or
+ * with a failed post is tried again by the next run, and its admin is DMed only after that.
+ */
 async function run(client: Client<true>): Promise<void> {
   const done = await launchedGuildIds();
   const guilds = [...client.guilds.cache.values()].filter(g => !done.has(g.id));
   status.servers.total = guilds.length;
   const byAdmin = new Map<string, Guild[]>();
+  const addTo = async (guild: Guild) => {
+    const adminId = await guildAdminId(guild).catch(() => guild.ownerId);
+    if (!byAdmin.has(adminId)) byAdmin.set(adminId, []);
+    byAdmin.get(adminId)!.push(guild);
+  };
 
   // 1. Channel posts
   for (const guild of guilds) {
     if (status.stopRequested) return;
-    const adminId = await guildAdminId(guild).catch(() => guild.ownerId);
-    if (!byAdmin.has(adminId)) byAdmin.set(adminId, []);
-    byAdmin.get(adminId)!.push(guild);
     const channel = findAnnouncementChannel(guild, getGuildMemory(guild.id).settings);
     if (!channel) {
       status.servers.noChannel++;
     } else {
+      let posted = false;
       try {
         await channel.send(await buildLaunchPost(guild, guildLocale(guild.id, guild)));
+        posted = true;
         status.servers.posted++;
       } catch (err) {
         status.servers.failed++;
         console.warn(`[LAUNCH] guild=${guild.id} post failed: ${errMsg(err)}`);
       }
+      if (posted) {
+        await db.query('UPDATE guilds SET launched_at = UTC_TIMESTAMP(3) WHERE guild_id = ?', [guild.id]);
+        setConfig('launchPending', [...new Set([...(getConfig('launchPending') ?? []), guild.id])]);
+        await addTo(guild);
+      }
     }
-    await db.query('UPDATE guilds SET launched_at = UTC_TIMESTAMP(3) WHERE guild_id = ?', [guild.id]);
     await sleep(STEP_MS);
   }
 
-  // 2. One DM per admin, for all of their servers
+  // A resumed run: servers an earlier run posted in but stopped before their DM still get it.
+  // Keyed by server: a server whose DM went out is never DMed again, whoever owns it now.
   const dmed = new Set(getConfig('launchDmed') ?? []);
-  const admins = [...byAdmin].filter(([id]) => !dmed.has(id));
+  const pending = new Set(getConfig('launchPending') ?? []);
+  for (const guild of client.guilds.cache.values()) {
+    if (done.has(guild.id) && pending.has(guild.id) && !dmed.has(guild.id)) await addTo(guild);
+  }
+  const settle = (servers: Guild[]) => {
+    for (const g of servers) { dmed.add(g.id); pending.delete(g.id); }
+    setConfig('launchDmed', [...dmed]);
+    setConfig('launchPending', [...pending]);
+  };
+
+  // 2. One DM per admin, for all of their servers (an admin DMed before has had theirs)
+  const admins = [...byAdmin].filter(([id, servers]) => {
+    if (!dmed.has(id)) return true;
+    settle(servers);
+    return false;
+  });
   status.admins.total = admins.length;
   for (const [adminId, servers] of admins) {
     if (status.stopRequested) return;
@@ -157,7 +185,7 @@ async function run(client: Client<true>): Promise<void> {
       console.warn(`[LAUNCH] admin=${adminId} DM failed: ${errMsg(err)}`);
     }
     dmed.add(adminId);
-    setConfig('launchDmed', [...dmed]);
+    settle(servers);
     await sleep(STEP_MS);
   }
 }

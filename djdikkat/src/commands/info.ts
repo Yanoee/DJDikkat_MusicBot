@@ -8,7 +8,6 @@
 import { MessageFlags, PermissionFlagsBits } from 'discord.js';
 import { getState, peekState } from '../music/state.ts';
 import { pickNode } from '../music/player.ts';
-import { getStatsMeta } from '../services/stats.ts';
 import { getStatsMessage, setStatsMessage, clearStatsMessage } from '../services/memory.ts';
 import { guildLocale } from '../services/locale.ts';
 import { deleteMessage } from '../ui/player-card.ts';
@@ -31,10 +30,10 @@ export const health: Command = {
   data: slash('health', 'cmd.health'),
   async execute(interaction) {
     if (!interaction.memberPermissions.has(PermissionFlagsBits.Administrator)) return say(interaction, 'common.admins_only');
-    // DB lookup + DM can take longer than Discord's 3s window — ack first.
+    // The DM can take longer than Discord's 3s window — ack first.
     await interaction.deferReply({ flags: MessageFlags.Ephemeral });
     const { client, guildId, user } = interaction;
-    const message = await buildHealthMessage(client, getState(guildId), getStatsMeta(), pickNode(client), user.id, guildId, userLocale(interaction));
+    const message = buildHealthMessage(client, getState(guildId), pickNode(client), user.id, guildId, userLocale(interaction));
     return sendDm(interaction, message, 'health', 'health.sent');
   }
 };

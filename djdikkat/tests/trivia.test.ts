@@ -287,3 +287,50 @@ test('Spotify: only another artist\'s song with that title → no fact', async (
   const trivia = createTrivia({ fetch: noWiki, spotify: sp.get });
   assert.equal(await trivia.getFact(track('Dua Lipa - Levitating', 'Dua Lipa'), 'en'), null);
 });
+
+// ── Confirmed artist (radio host says an artist only when sure) ──
+
+test('getArtist: a Spotify match names the real artist; a random upload gets null', async () => {
+  const sp = spotifyFake([
+    { id: 'right1234567', name: 'Levitating', duration_ms: 203_000, artists: [{ id: 'dua12345678', name: 'Dua Lipa' }], album: { name: 'Future Nostalgia', album_type: 'album', release_date: '2020-03-27' } }
+  ]);
+  const trivia = createTrivia({ fetch: noWiki, spotify: sp.get });
+  assert.equal(await trivia.getArtist(track('Dua Lipa - Levitating', 'Some Fan Channel'), 'en'), 'Dua Lipa');
+  const none = createTrivia({ fetch: noWiki, spotify: spotifyFake([]).get });
+  assert.equal(await none.getArtist(track('my minecraft montage', 'xXGamer99Xx'), 'en'), null);
+  assert.equal(await createTrivia({ fetch: noWiki, spotify: null }).getArtist(track('Radio', 'Live', { isStream: true }), 'en'), null);
+});
+
+test('getArtist: a title without an artist matches by exact title + same length, one artist only', async () => {
+  const numb = { id: 'numb1234567', name: 'Comfortably Numb', duration_ms: 382_500, artists: [{ id: 'pf123456789', name: 'Pink Floyd' }], album: { name: 'The Wall', album_type: 'album', release_date: '1979-11-30' } };
+  const fan = track('Comfortably Numb', 'classicrockfan', { length: 383_000 });
+  assert.equal(await createTrivia({ fetch: noWiki, spotify: spotifyFake([numb]).get }).getArtist(fan, 'en'), 'Pink Floyd');
+  // Length off by more than 1.5 s: not sure.
+  assert.equal(await createTrivia({ fetch: noWiki, spotify: spotifyFake([numb]).get }).getArtist(track('Comfortably Numb', 'classicrockfan', { length: 393_000 }), 'en'), null);
+  // Two artists with such a song: not sure.
+  const cover = { ...numb, id: 'cover123456', artists: [{ id: 'cv123456789', name: 'Cover Band' }] };
+  assert.equal(await createTrivia({ fetch: noWiki, spotify: spotifyFake([numb, cover]).get }).getArtist(fan, 'en'), null);
+});
+
+test('getArtist: a one-word title needs its artist in the upload too', async () => {
+  const marooned = { id: 'maro1234567', name: 'Marooned', duration_ms: 329_500, artists: [{ id: 'pf123456789', name: 'Pink Floyd' }], album: { name: 'The Division Bell', album_type: 'album', release_date: '1994-03-28' } };
+  // Title + length alone: too common a word to be sure.
+  assert.equal(await createTrivia({ fetch: noWiki, spotify: spotifyFake([marooned]).get }).getArtist(track('Marooned', 'classicrockfan', { length: 330_000 }), 'en'), null);
+  // The channel names the artist: sure.
+  assert.equal(await createTrivia({ fetch: noWiki, spotify: spotifyFake([marooned]).get }).getArtist(track('Marooned', 'Pink Floyd Archive', { length: 330_000 }), 'en'), 'Pink Floyd');
+});
+
+test('getFact: each server keeps its own rotation', async () => {
+  const sp = spotifyFake([
+    { id: 'right1234567', name: 'Levitating', duration_ms: 203_000, artists: [{ id: 'dua12345678', name: 'Dua Lipa' }], album: { name: 'Future Nostalgia', album_type: 'album', release_date: '2020-03-27' } }
+  ]);
+  const trivia = createTrivia({ fetch: noWiki, spotify: sp.get });
+  const a = track('Dua Lipa - Levitating', 'Dua Lipa');
+  const b = track('Levitating', 'Dua Lipa', { identifier: 'other-upload' });
+  const c = track('Levitating', 'Dua Lipa', { identifier: 'third-upload' });
+  // Server 1 heard the album fact; server 2's first fact of another upload isn't pushed off the album by that.
+  assert.equal((await trivia.getFact(a, 'en', 'g1'))?.kind, 'album');
+  assert.equal((await trivia.getFact(b, 'en', 'g2'))?.kind, 'album');
+  // Server 1 again, on a fresh upload: the kind it just heard is skipped.
+  assert.equal((await trivia.getFact(c, 'en', 'g1'))?.kind, 'genre');
+});

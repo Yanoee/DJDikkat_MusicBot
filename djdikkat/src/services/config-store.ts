@@ -30,14 +30,20 @@ export interface ConfigMap {
   logLevel: string;
   presence: PresenceConfig;
   savedPresence: PresenceConfig; // presence to restore when maintenance ends
-  launchDmed: string[];          // admins who already got the v6 launch DM
+  launchDmed: string[];          // admins (and, since 7.2, server ids) that already got the v6 launch DM
+  launchPending: string[];       // servers posted by a launch run whose admin DM hasn't gone out yet (launch.ts resume)
   djDmed: string[];              // admins who already got the DJ role DM
   updatePosted: string[];        // servers that got the v6 "what's new" post (kept for the record)
   update7Posted: string[];       // servers that already got the v7 "what's new" post
   rotation: { lines: string[]; seconds: number }; // the rotating status lines (admin → Controls → Presence)
   playback: PlaybackSnapshot;    // what was playing at the last shutdown / save (music/resume.ts)
+  homeLikes: { uri: string; title: string; userId: string; at: number }[]; // a week of likes in the home server's room (music/home.ts)
   transitionsRuleMigrated: boolean; // access.ts migrateTransitionsRule ran (once)
   radioRuleMigrated: boolean;       // access.ts migrateRadioRule ran (once)
+  homeSeed: string;                 // home server 24/7 channel: link or search it starts from when nothing is queued (music/home.ts)
+  djSwitched: string[];             // servers the DJ mode rollout put in Normal mode (dj-mode.ts), so a re-run doesn't call them "kept"
+  historyCleared: Record<string, string>;
+  panelInvited: Record<string, string[]>; // guild id → people who got (or never needed) the panel invite (panel-invite.ts) // guild id → ISO time its history was reset; older plays stay for the stats but aren't shown (memory.ts)
 }
 
 /** Playback saved for the next start, plus the NodeLink session it can resume. */

@@ -1,7 +1,7 @@
 // Radio host lines — `npm test`. Every kind speaks in both languages, Turkish suffixes, title cleaning, seeded picks.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { LINE_KINDS, buildLine, isMilestone, speakArtist, speakSong, trNumber, trOrdinal, trSuffix } from '../src/music/radio-lines.ts';
+import { LINE_KINDS, buildLine, sameArtist, isMilestone, speakArtist, speakSong, trNumber, trOrdinal, trSuffix } from '../src/music/radio-lines.ts';
 import type { LineData } from '../src/music/radio-lines.ts';
 import type { Fact } from '../src/music/trivia.ts';
 
@@ -44,7 +44,7 @@ test('each kind has 6+ variants per language when all data is there', () => {
     for (const kind of LINE_KINDS) {
       if (kind === 'trivia') continue;   // trivia variants depend on the fact kind
       const seen = new Set<string>();
-      for (let s = 1; s <= 400; s++) seen.add(buildLine(kind, { ...FULL, fact: facts, song: { ...FULL.song!, name: 'Bender' } }, locale, seeded(s)).split('...')[0]!.split('!')[0]!);
+      for (let s = 1; s <= 400; s++) seen.add(buildLine(kind, { ...FULL, fact: facts, song: { ...FULL.song!, name: 'Bender', minutes: 9.5 } }, locale, seeded(s)).split('...')[0]!.split('!')[0]!);
       assert.ok(seen.size >= 5, `${kind}/${locale}: ${seen.size}`);
     }
   }
@@ -259,4 +259,88 @@ test('review 2026-11-14: unsure English endings, empty titles, bare links, Engli
   assert.ok(!/discord|\.gg/i.test(buildLine('next', { song: { title: 'Kuzu Kuzu discord.gg/abc', author: 'Tarkan' } }, 'en', () => 0)));
   const lines = Array.from({ length: 40 }, (_, s) => buildLine('request', { song: { title: 'Grinder', author: 'Frank Klepacki', name: 'isabel' } }, 'en', seeded(s)));
   assert.ok(!lines.some(l => l.includes('İ')), lines.join('\n'));
+});
+
+test('confirmed artist: null says no artist (no channel names), a string is said', () => {
+  const random = { title: 'Marooned', author: 'classicrockfan', artist: null };
+  for (let s = 1; s <= 200; s++) {
+    for (const kind of ['next', 'after', 'request', 'autoplay'] as const) {
+      const line = buildLine(kind, { song: random, prev: { title: 'Hey You', author: 'xXGamer99Xx', artist: null } }, 'en', seeded(s));
+      assert.ok(!/classicrockfan|xXGamer99Xx/i.test(line), line);
+    }
+  }
+  const pf = { title: 'Marooned', author: 'classicrockfan', artist: 'Pink Floyd' };
+  const lines = new Set(Array.from({ length: 300 }, (_, s) => buildLine('next', { song: pf }, 'en', seeded(s))));
+  assert.ok([...lines].some(l => /Pink Floyd/.test(l)));
+  assert.ok(![...lines].some(l => /classicrockfan/.test(l)));
+});
+
+test('rotation: every wording of a kind is said once before any comes back', () => {
+  const used = new Set<string>();
+  const data = { song: { title: 'Grinder', author: 'Frank Klepacki - Topic', artist: 'Frank Klepacki' }, used };
+  const all = new Set(Array.from({ length: 600 }, (_, s) => buildLine('next', { ...data, used: new Set<string>() }, 'en', seeded(s))));
+  const round = Array.from({ length: all.size }, (_, s) => buildLine('next', data, 'en', seeded(s + 1000)));
+  assert.equal(new Set(round).size, all.size, 'one full round has no repeats');
+  assert.ok(all.size >= 35, `next has ${all.size} wordings`);
+});
+
+test('after: two-part lines give many combinations', () => {
+  const data = { song: { title: 'Grinder', artist: 'Frank Klepacki' }, prev: { title: 'Hell March', artist: 'Frank Klepacki', name: 'Bender' } };
+  const all = new Set(Array.from({ length: 2000 }, (_, s) => buildLine('after', data, 'en', seeded(s))));
+  assert.ok(all.size >= 300, `after has ${all.size} variants`);
+});
+
+test('extras: same artist twice and long songs; Turkish falls back', () => {
+  const same = { song: { title: 'Marooned', artist: 'Pink Floyd' }, prev: { title: 'Hey You', artist: 'pink floyd' } };
+  for (let s = 1; s <= 30; s++) assert.match(buildLine('same_artist', same, 'en', seeded(s)), /Pink Floyd/);
+  assert.ok(sameArtist('Pink Floyd', 'pink floyd') && !sameArtist('Pink Floyd', null));
+  // No confirmed artist: an "after" line instead.
+  assert.ok(!/undefined|null/.test(buildLine('same_artist', { song: { title: 'A', artist: null }, prev: { title: 'B', artist: null } }, 'en', () => 0)));
+  const long = { song: { title: 'Echoes', artist: 'Pink Floyd', minutes: 23.5 } };
+  const lines = Array.from({ length: 60 }, (_, s) => buildLine('long_song', long, 'en', seeded(s)));
+  assert.ok(lines.some(l => /23 minutes/.test(l)), lines.join('\n'));
+  assert.ok(lines.every(l => /Echoes/.test(l)));
+  for (let s = 1; s <= 30; s++) assert.match(buildLine('same_artist', same, 'tr', seeded(s)), /Pink Floyd/);
+  const trLong = Array.from({ length: 60 }, (_, s) => buildLine('long_song', long, 'tr', seeded(s)));
+  assert.ok(trLong.some(l => /yirmi üç dakika/.test(l)), trLong.join(' | '));
+  assert.ok(trLong.every(l => /Echoes/.test(l) && !/\d/.test(l)));
+});
+
+test('trivia: longer two-part English lines, years ago only for old songs', () => {
+  const song = { title: 'Marooned', artist: 'Pink Floyd' };
+  const fact = { kind: 'released', data: { title: 'Marooned', artist: 'Pink Floyd', year: '1994' } };
+  const now = new Date('2026-11-16T12:00:00Z');
+  const lines = new Set(Array.from({ length: 400 }, (_, s) => buildLine('trivia', { song, fact, now }, 'en', seeded(s))));
+  assert.ok(lines.size >= 20, `${lines.size}`);
+  assert.ok([...lines].some(l => /32 years ago/.test(l)));
+  assert.ok([...lines].some(l => /the nineties/.test(l)));
+  assert.ok([...lines].every(l => /Marooned/.test(l)), [...lines].join('\n'));
+  const fresh = { kind: 'released', data: { title: 'X', artist: 'Y', year: '2025' } };
+  for (let s = 1; s <= 100; s++) assert.ok(!/years ago|years of/.test(buildLine('trivia', { song, fact: fresh, now }, 'en', seeded(s))));
+});
+
+test('Turkish v2: many wordings, rotation, two-part lines, no unsure endings, no digits', () => {
+  const pf = { title: 'Marooned', author: 'classicrockfan', artist: 'Pink Floyd', name: 'Ada', minutes: 5.5 };
+  const prev = { title: 'Hey You', author: 'x', artist: 'Pink Floyd', name: 'Bender' };
+  const fact = { kind: 'album', data: { title: 'Marooned', artist: 'Pink Floyd', album: 'The Division Bell', year: '1994' } };
+  const now = new Date('2026-11-16T19:00:00Z');
+  const count = (kind: Parameters<typeof buildLine>[0], data: LineData, n = 1500) =>
+    new Set(Array.from({ length: n }, (_, s) => buildLine(kind, { ...data, now }, 'tr', seeded(s))));
+  const next = count('next', { song: pf });
+  const after = count('after', { song: { ...pf, artist: 'Tarkan' }, prev }, 3000);
+  const trivia = count('trivia', { song: pf, fact });
+  assert.ok(next.size >= 40, `next ${next.size}`);
+  assert.ok(after.size >= 300, `after ${after.size}`);
+  assert.ok(trivia.size >= 20, `trivia ${trivia.size}`);
+  for (const line of [...next, ...after, ...trivia]) {
+    assert.ok(!/Marooned'|Hey You'|undefined|null|\d/.test(line), line);
+  }
+  const used = new Set<string>();
+  const round = Array.from({ length: next.size }, (_, s) => buildLine('next', { song: pf, used, now }, 'tr', seeded(s + 5000)));
+  assert.equal(new Set(round).size, next.size, 'one full round has no repeats');
+  const old = { kind: 'released', data: { title: 'Marooned', artist: 'Pink Floyd', year: '1994' } };
+  const said = [...count('trivia', { song: pf, fact: old })].join(' ');
+  assert.match(said, /otuz iki yıl/);
+  assert.match(said, /doksanlar/);
+  assert.ok(!/classicrockfan/.test([...count('next', { song: { ...pf, artist: null } })].join(' ')));
 });

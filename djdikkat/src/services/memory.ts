@@ -6,7 +6,9 @@
  *
  * Tables:
  *   guilds — settings + UI / stats message IDs (one row per guild)
- *   plays  — every track played (history = newest HISTORY_MAX per guild)
+ *   plays  — every track played (history = newest HISTORY_MAX per guild,
+ *            after the guild's last history reset: the rows stay for stats)
+ *   song_meta, guild_events — public stats (one row per song, joins/leaves)
  *
  * Everything is preloaded into memory by loadAll() at startup, so
  * all getters stay synchronous. Writes update the cache first and
@@ -17,6 +19,9 @@
  ************************************************************/
 import type { Client, Guild } from 'discord.js';
 import * as db from './db.ts';
+import { getConfig, setConfig } from './config-store.ts';
+import { knownLength, normaliseSource, songKey } from './song-key.ts';
+import type { EndReason } from './song-key.ts';
 import type { GuildPermissions } from './access.ts';
 import type { WelcomeConfig } from './greeting.ts';
 import type { GuildFeatures } from './features.ts';
@@ -74,7 +79,7 @@ interface GuildRow {
   stats_posted_at: Date | null;
 }
 
-const HISTORY_MAX    = 200;
+export const HISTORY_MAX = 200;
 const WRITE_DEBOUNCE = 250; // ms
 
 const memCache = new Map<string, GuildMemory>();
@@ -140,20 +145,35 @@ export async function loadAll(): Promise<{ guilds: number; plays: number }> {
     });
   }
 
+  // config-store loads in parallel with this, so the reset times are read here directly.
+  const [cleared] = await db.query<{ value: string }[]>("SELECT value FROM bot_config WHERE name = 'historyCleared'");
+  const clearedAt = parseJson<Record<string, string>>(cleared?.value ?? null) ?? {};
+  // Only the columns the history needs, and only the newest HISTORY_MAX rows per guild.
   const rows = await db.query<{ guild_id: string; title: string; url: string | null; user_id: string | null; user_tag: string | null; played_at: Date }[]>(
     `SELECT guild_id, title, url, user_id, user_tag, played_at FROM (
-       SELECT p.*, ROW_NUMBER() OVER (PARTITION BY guild_id ORDER BY played_at DESC, id DESC) AS rn
-       FROM plays p
-     ) t WHERE rn <= ? ORDER BY guild_id, played_at DESC, id DESC`,
+       SELECT guild_id, title, url, user_id, user_tag, played_at, id,
+              ROW_NUMBER() OVER (PARTITION BY guild_id ORDER BY id DESC) AS rn
+       FROM plays
+       WHERE guild_id IN (SELECT guild_id FROM guilds WHERE in_guild = 1)
+     ) t WHERE rn <= ? ORDER BY guild_id, id DESC`,
     [HISTORY_MAX]
   );
+  let shown = 0;
   for (const r of rows) {
+    if (hiddenByReset(r.played_at, clearedAt[r.guild_id])) continue;
+    shown++;
     loadMemory(r.guild_id).history.push({
       title: r.title, url: r.url, userId: r.user_id, userTag: r.user_tag, ts: r.played_at.toISOString()
     });
   }
 
-  return { guilds: memCache.size, plays: rows.length };
+  return { guilds: memCache.size, plays: shown };
+}
+
+/** True for a play from before the guild's last history reset (`clearedAt` ISO, or none). */
+export function hiddenByReset(playedAt: Date, clearedAt: string | undefined): boolean {
+  const at = clearedAt ? Date.parse(clearedAt) : NaN;
+  return Number.isFinite(at) && playedAt.getTime() <= at;
 }
 
 // ── Debounced guild row writer ────────────────────────────
@@ -248,7 +268,30 @@ export async function syncAllGuildInfo(client: Client): Promise<void> {
 
 // ── History ───────────────────────────────────────────────
 
-export function recordHistory(guildId: string, p: { title?: string; url?: string | null; userId?: string | null; userTag?: string | null; artwork?: string | null }): void {
+/** A started song, as recordHistory gets it (the stats fields are optional for older callers). */
+export interface PlayStart {
+  title?: string; url?: string | null; userId?: string | null; userTag?: string | null; artwork?: string | null;
+  author?: string | null; length?: number | null; isStream?: boolean; sourceName?: string | null; autoplay?: boolean;
+}
+
+// One row per song: the first play ever stays, newer details win when they're known.
+// A live play knows the song's length, so the backfill never needs to look it up.
+const UPSERT_SONG_META = `
+  INSERT INTO song_meta (song_key, first_at, title, author, url, artwork, source, length_ms, is_stream, lookup, looked_at)
+  VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'ok', ?)
+  ON DUPLICATE KEY UPDATE
+    first_at = LEAST(first_at, VALUES(first_at)), title = VALUES(title),
+    author = COALESCE(VALUES(author), author), url = COALESCE(VALUES(url), url),
+    artwork = COALESCE(VALUES(artwork), artwork), source = COALESCE(VALUES(source), source),
+    length_ms = COALESCE(VALUES(length_ms), length_ms), is_stream = COALESCE(VALUES(is_stream), is_stream),
+    lookup = 'ok', looked_at = COALESCE(looked_at, VALUES(looked_at))`;
+
+/**
+ * Adds a started song to the history and the plays table. Resolves to the new
+ * row's id (null if the write failed) so finishPlay can fill in how it ended;
+ * the insert itself stays in the background, nobody waits on it.
+ */
+export function recordHistory(guildId: string, p: PlayStart): Promise<number | null> {
   const entry: HistoryEntry = {
     title:   p.title   || 'Unknown',
     url:     p.url     || null,
@@ -260,9 +303,43 @@ export function recordHistory(guildId: string, p: { title?: string; url?: string
   mem.history.unshift(entry);
   if (mem.history.length > HISTORY_MAX) mem.history.length = HISTORY_MAX;
 
-  db.background(db.query('INSERT INTO plays (guild_id, title, url, user_id, user_tag, artwork, played_at) VALUES (?, ?, ?, ?, ?, ?, ?)',
-    [guildId, entry.title.slice(0, 512), entry.url?.slice(0, 1024) ?? null, entry.userId,
-     entry.userTag?.slice(0, 100) ?? null, p.artwork?.slice(0, 1024) ?? null, new Date(entry.ts)]), `record play for guild ${guildId}`);
+  const title = entry.title.slice(0, 512);
+  const url = entry.url?.slice(0, 1024) ?? null;
+  const artwork = p.artwork?.slice(0, 1024) || null;
+  const author = p.author?.slice(0, 255) || null;
+  const key = songKey(title, url);
+  const source = normaliseSource(p.sourceName, url);
+  const isStream = p.isStream ? 1 : 0;
+  const lengthMs = knownLength(p.length, !!p.isStream);
+  const at = new Date(entry.ts);
+
+  const id = db.query<{ insertId: number }>(
+    `INSERT INTO plays (guild_id, title, url, user_id, user_tag, artwork, played_at, song_key, source, author, length_ms, is_stream, autoplay)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    [guildId, title, url, entry.userId, entry.userTag?.slice(0, 100) ?? null, artwork, at,
+     key, source, author, lengthMs, isStream, p.autoplay ? 1 : 0]
+  ).then(res => Number(res.insertId) || null, (err: Error) => {
+    console.error(`[DB] record play for guild ${guildId} failed: ${err.message}`);
+    return null;
+  });
+  db.background(db.query(UPSERT_SONG_META, [key, at, title, author, url, artwork, source, lengthMs, isStream, at]),
+    `song meta for guild ${guildId}`);
+  return id;
+}
+
+/** How a play ended. Only the first call for a row counts (end_reason IS NULL). */
+export function finishPlay(id: Promise<number | null>, listenedMs: number, reason: EndReason): void {
+  void id.then(playId => {
+    if (!playId) return;
+    db.background(db.query('UPDATE plays SET listened_ms = ?, end_reason = ? WHERE id = ? AND end_reason IS NULL',
+      [Math.max(0, Math.round(listenedMs)), reason, playId]), `finish play ${playId}`);
+  });
+}
+
+/** A server joined or left, for the public stats (guild_events). */
+export function recordGuildEvent(guild: Guild, kind: 'join' | 'leave'): void {
+  db.background(db.query('INSERT INTO guild_events (guild_id, kind, member_count, at) VALUES (?, ?, ?, ?)',
+    [guild.id, kind, Number.isFinite(guild.memberCount) ? guild.memberCount : null, new Date()]), `${kind} event for guild ${guild.id}`);
 }
 
 export function getHistoryPage(guildId: string, page: number, pageSize: number) {
@@ -286,16 +363,34 @@ export const getGuildMessagesRaw = loadMessages;
 
 // ── Reset (guild-scoped, never cross-guild) ───────────────
 
-/** Settings back to defaults + history wiped. */
+/**
+ * What "Reset memory" keeps: the switchable features (with the AutoMod rule ids, so the rules
+ * the bot made stay under its control, and the weekly reminder opt-out) and when the weekly
+ * card was last posted (a reset must not make it due again).
+ */
+export function resetSettings(old: GuildSettings): GuildSettings {
+  return { ...emptyMemory().settings, features: old.features, lastAnnouncementAt: old.lastAnnouncementAt };
+}
+
+/** Settings back to defaults (see resetSettings) + history cleared. */
 export async function resetGuildMemory(guildId: string): Promise<void> {
-  memCache.set(guildId, emptyMemory());
-  await db.query('DELETE FROM plays WHERE guild_id = ?', [guildId]);
+  const old = loadMemory(guildId).settings;
+  memCache.set(guildId, { settings: resetSettings(old), history: [] });
+  clearHistoryFrom(guildId);
   await writeGuildRow(guildId);
 }
 
+/**
+ * Clears the history people see (/history, the panel). The plays rows stay: the public
+ * stats count them. The reset time is kept so the old rows don't come back on a restart.
+ */
 export async function resetGuildHistory(guildId: string): Promise<void> {
   loadMemory(guildId).history = [];
-  await db.query('DELETE FROM plays WHERE guild_id = ?', [guildId]);
+  clearHistoryFrom(guildId);
+}
+
+function clearHistoryFrom(guildId: string): void {
+  setConfig('historyCleared', { ...getConfig('historyCleared'), [guildId]: new Date().toISOString() });
 }
 
 export async function resetGuildMessages(guildId: string): Promise<void> {

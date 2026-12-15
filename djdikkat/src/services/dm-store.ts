@@ -38,39 +38,48 @@ export async function trackDm(channelId: string, messageId: string, type = 'dm')
   })(), 'track DM');
 }
 
-/** Deletes every tracked DM. Unreachable ones are kept for the next attempt. */
+/**
+ * Deletes every tracked DM. Unreachable ones are kept for the next attempt.
+ * Works on a copy: DMs tracked while it runs stay tracked (and in the DB).
+ */
 export async function cleanDms(client: Client): Promise<{ deleted: number; failed: number }> {
   let deleted = 0;
   let failed  = 0;
-  const keep: TrackedDm[] = [];
+  const checked = [...cache];
+  const keep = new Set<TrackedDm>();
 
-  for (const entry of cache) {
+  for (const entry of checked) {
     try {
       const channel = await client.channels.fetch(entry.channelId).catch(() => null);
-      if (!channel?.isTextBased()) { failed++; keep.push(entry); continue; }
+      if (!channel?.isTextBased()) { failed++; keep.add(entry); continue; }
       const msg = await channel.messages.fetch(entry.messageId).catch(() => null);
       if (msg) { await msg.delete(); deleted++; }
       // message gone (deleted now or already) — drop it from the list
     } catch {
       failed++;
-      keep.push(entry);
+      keep.add(entry);
     }
   }
 
-  const done = cache.filter(e => !keep.includes(e)).map(e => e.messageId);
-  cache = keep;
-  if (done.length) await db.query('DELETE FROM dm_messages WHERE message_id IN (?)', [done]);
+  const done = new Set(checked.filter(e => !keep.has(e)));
+  cache = cache.filter(e => !done.has(e));
+  if (done.size) await db.query('DELETE FROM dm_messages WHERE message_id IN (?)', [[...done].map(e => e.messageId)]);
   return { deleted, failed };
 }
 
 /**
  * Sweeps cached DM channels + every guild owner's DM channel and deletes the
- * bot's messages there — covers DMs sent before tracking existed.
+ * bot's messages there — covers DMs sent before tracking existed. Afterwards
+ * only the tracked rows of channels it actually swept (and that existed when
+ * it started) are dropped; anything else stays for "Clean DMs".
  */
 export async function scanAndCleanDms(client: Client): Promise<{ deleted: number; failed: number; scanned: number }> {
   let deleted = 0;
   let failed  = 0;
   const scanned = new Set<string>();
+  const before = new Set(cache);
+  const [top] = await db.query<{ id: number | null }[]>('SELECT MAX(id) AS id FROM dm_messages');
+  const lastId = Number(top?.id ?? 0);
 
   async function cleanChannel(channel: DMChannel | null): Promise<void> {
     if (!channel || scanned.has(channel.id)) return;
@@ -84,16 +93,17 @@ export async function scanAndCleanDms(client: Client): Promise<{ deleted: number
     } catch { failed++; }
   }
 
-  for (const channel of client.channels.cache.values()) {
+  for (const channel of [...client.channels.cache.values()]) {
     if (channel.type === ChannelType.DM && !channel.partial) await cleanChannel(channel);
   }
-  for (const guild of client.guilds.cache.values()) {
+  for (const guild of [...client.guilds.cache.values()]) {
     const owner = await client.users.fetch(guild.ownerId).catch(() => null);
     await cleanChannel(await owner?.createDM().catch(() => null) ?? null);
   }
 
-  // a full sweep supersedes the tracked list
-  cache = [];
-  await db.query('DELETE FROM dm_messages');
+  cache = cache.filter(e => !(before.has(e) && scanned.has(e.channelId)));
+  if (scanned.size && lastId > 0) {
+    await db.query('DELETE FROM dm_messages WHERE id <= ? AND channel_id IN (?)', [lastId, [...scanned]]);
+  }
   return { deleted, failed, scanned: scanned.size };
 }

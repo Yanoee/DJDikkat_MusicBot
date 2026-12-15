@@ -47,8 +47,12 @@ export const djModeStatus = () => status;
 const untouched = (client: Client<true>) => [...client.guilds.cache.values()].filter(g => !getGuildMemory(g.id).settings.permissions);
 const djRoleReady = (guild: Guild) =>
   guild.roles.cache.some(r => !r.managed && r.name.toLowerCase() === 'dj') || !!guild.members.me?.permissions.has(PermissionFlagsBits.ManageRoles);
+const switchedByUs = (guildId: string) => (getConfig('djSwitched') ?? []).includes(guildId);
+/** A server this rollout already put in Normal mode (an earlier, stopped run): ready when its DJ role is set. */
+const switchedRole = (guild: Guild): RoleStatus => getGuildMemory(guild.id).settings.permissions?.djRoles.length ? 'ready' : 'missing';
 const roleStatus = (guild: Guild): RoleStatus =>
-  getGuildMemory(guild.id).settings.permissions ? 'kept' : djRoleReady(guild) ? 'ready' : 'missing';
+  !getGuildMemory(guild.id).settings.permissions ? (djRoleReady(guild) ? 'ready' : 'missing')
+    : switchedByUs(guild.id) ? switchedRole(guild) : 'kept';
 
 /** What a run would change, without changing anything. */
 export function djModePlan(client: Client<true>) {
@@ -130,8 +134,12 @@ async function run(client: Client<true>): Promise<void> {
       status.servers++;
       if (res.roleId) status.roles++; else status.noRole++;
       role = res.roleId ? 'ready' : 'missing';
+      // Remembered, so a later run (after a stop or an error) still tells this admin what we changed.
+      setConfig('djSwitched', [...new Set([...(getConfig('djSwitched') ?? []), guild.id])]);
       console.log(`[DJMODE] guild=${guild.id} normal mode, role=${res.roleId ?? 'none'}${res.created ? ' (created)' : ''}`);
       await sleep(STEP_MS);
+    } else if (switchedByUs(guild.id)) {
+      role = switchedRole(guild);
     } else status.kept++;
     const adminId = await guildAdminId(guild).catch(() => guild.ownerId);
     if (!byAdmin.has(adminId)) byAdmin.set(adminId, []);

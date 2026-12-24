@@ -16,7 +16,7 @@
 </p>
 
 <p align="center">
-  <img src="https://img.shields.io/badge/Version-v8.2.0-b5651d?style=flat-square" alt="Version v8.2.0">
+  <img src="https://img.shields.io/badge/Version-v8.3.0-b5651d?style=flat-square" alt="Version v8.3.0">
   <img src="https://img.shields.io/badge/Node.js-24+-3b82c4?style=flat-square&logo=nodedotjs&logoColor=white" alt="Node.js 24+">
   <img src="https://img.shields.io/badge/discord.js-14-3b82c4?style=flat-square&logo=discord&logoColor=white" alt="discord.js 14">
   <img src="https://img.shields.io/badge/TypeScript-strict-3b82c4?style=flat-square&logo=typescript&logoColor=white" alt="TypeScript, strict">
@@ -44,7 +44,7 @@ No premium. No ads. No vote locks. Built by one person, free for everyone.
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset=".github/readme/01-whats-new-dark.svg">
     <source media="(prefers-color-scheme: light)" srcset=".github/readme/01-whats-new-light.svg">
-    <img src=".github/readme/01-whats-new-dark.svg" alt="01 What's new in v8.2" width="100%">
+    <img src=".github/readme/01-whats-new-dark.svg" alt="01 What's new in v8.3" width="100%">
   </picture>
 </p>
 
@@ -56,16 +56,16 @@ No premium. No ads. No vote locks. Built by one person, free for everyone.
   </picture>
 </p>
 
-**v8.2.0: Karaoke Stage Jumbotron, Sing-Along Scoring, 134-Hit Songbook, Wardrobe Unlocks & Faster Website.** Everything below is live, and music playback stays 100% free.
+**v8.3.0: Animated Club Bartender & Drinks Menu, DJ-Only Booth, 4-Step Setup Wizard, Concert Jumbotron & Mic Scoring.** Everything below is live, and music playback stays 100% free.
 
 | | |
 |:---:|---|
-| 🎤 | **Concert Jumbotron, Vocal Remover & Mic Scoring.** Stage lyrics run on a drift-free 60 FPS clock with 4-beat countdown cues, a live **Vocals: REMOVED / GUIDE VOCALS** switch, and opt-in local browser microphone Sing-Along Pitch & Rhythm Scoring with a server Karaoke Leaderboard. |
-| 📚 | **134-Hit Worldwide Karaoke Songbook & Queue Protection.** Browse and queue 134 verified sing-along classics across Pop, Rock, Turkish, Throwbacks, World Hits and Duets (`/karaoke random`), while keeping your server queue and autoplay seeds protected. |
-| 👑 | **Expanded Pixel Wardrobe & Unlocks API.** 36 new semantic pixel items (capes, crowns, balaclavas, horns, hats, guitars, golden mics, champagne, party props, hairstyles and shoes), 22 hair colors, automatic Top.gg vote unlocks, VIP/Donor/Promoter tiers and an optional cosmetic Support Wall. |
-| 🛡️ | **Voice Room Permissions Fixed.** Updated default invite permissions (`Manage Channels` + `Move Members`), a 1-click **Update Bot Permissions** flow for existing servers, and a **Use Existing Voice Channel** selector for Karaoke events. |
-| 📝 | **5-Pass Synced Lyrics & Web Panel Lyrics Drawer.** Automatic tag stripping (Remastered, Official Video, Soundtrack) for accurate synced lyrics in Discord (`/lyrics`), Karaoke Stage and a click-to-seek Live Synced Lyrics drawer right under the Web Panel player. |
-| ⚡ | **Faster Website & 6 Sources + 48+ Radio.** Minified pre-compressed bundles, lazy-loaded images and idle-deferred snow engine startup alongside YouTube, YouTube Music, Spotify, Apple Music, Deezer, SoundCloud, 48+ live world radio stations, Free 24/7 mode, Fair Queue and Vote-to-Skip. |
+| 🍸 | **Animated Club Bartender & 10 Free Session Coins.** Click the animated Bartender behind the bar to order 8 club drinks and glasses (Club Lager, Neon Martini, VIP Champagne, Bottle Service, free Club Water, and more) using 10 free play-only coins per session, carried live in your avatar's hand on stage. |
+| 🎧 | **DJ-Only Booth & Behind-Bar Protection.** The raised DJ Booth behind the turntables is locked strictly to Server Admins and DJ roles on both client and server, while behind the bar stays exclusive to the Bartender. |
+| 🎛️ | **4-Step Interactive Event Wizard & Voice Room Studio.** Launch events cleanly step-by-step with forced Title Card fields, a full Voice Room Creator (custom room name, category picker, user limit, and boost-tier bitrate), and zero-refresh live bot permission auto-detection. |
+| 🎤 | **Concert Jumbotron, Vocal Remover & Mic Scoring.** Drift-free 60 FPS synced lyrics with 4-beat countdown cues, live **Vocals: REMOVED / GUIDE VOCALS** toggle, Character Creator on entry, full-bleed widescreen Stage, and local browser mic Sing-Along Scoring with server leaderboard. |
+| 📚 | **134-Hit Worldwide Karaoke Songbook & Queue Protection.** Browse and queue 134 verified sing-along hits across Pop, Rock, Turkish, Throwbacks, World Hits and Duets (`/karaoke random`), while keeping your server queue and autoplay seeds protected. |
+| 👑 | **Expanded Pixel Wardrobe, Unlocks API & Faster Website.** 36 semantic pixel items (capes, crowns, balaclavas, horns, hats, guitars, golden mics, props, hairstyles, shoes), 22 hair colors, Top.gg vote unlocks, VIP/Donor/Promoter tiers, minified pre-compressed bundles, and 6 music sources + 48+ live radio stations. |
 
 <br>
 
@@ -219,7 +219,7 @@ This repository is the bot itself, in [`djdikkat/`](djdikkat).
 | `src/ui` | Player, queue, stats, health, setup, welcome, donate and animated GIF stage invite cards |
 | `src/i18n` | English and Turkish localization strings |
 | `src/internal` | The bot's localhost-only API for the website and web panel (behind shared secrets) |
-| `tests` | `npm test`: 332 tests covering search, autoplay, fair queue, transitions, card guards, radio host, lyrics, karaoke catalog and card rendering |
+| `tests` | `npm test`: 335 tests covering search, autoplay, fair queue, transitions, card guards, radio host, lyrics, karaoke catalog, stage DJ/bar permissions and card rendering |
 
 ### Self-hosting
 

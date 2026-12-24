@@ -51,7 +51,9 @@ import type { KaraokeCategory } from '../music/karaoke-catalog.ts';
 import {
   assignStageSpotlight, clearStageRoom, getRoomStrictKaraoke, getStageRoomSnapshot, isStageEmote,
   leaveStageMic, recordStageEmote, removeStagePlayer, requestStageMic,
-  setRoomLyricsOffset, syncRoomEventConfig, upsertStagePlayer
+  setRoomLyricsOffset, syncRoomEventConfig, upsertStagePlayer,
+  orderStageDrink,
+  BAR_MENU
 } from '../music/stage-hub.ts';
 import { createOrUpdateStageVoiceChannel, deleteStageVoiceChannel, postOrUpdateStageInviteCard } from '../ui/stage-invite-card.ts';
 import { query as dbQuery, background as dbBackground } from '../services/db.ts';
@@ -717,7 +719,7 @@ export function buildPanelRoutes(client: Client<true>) {
       return [200, { guilds }];
     }
 
-    const m = path.match(/^\/panel\/guild\/(\d{17,20})\/(state|action|member|meta|config|avatars|members|search|resolve|leave|stage|stage-emote|stage-profile|stage-leave|stage-authorize|stage-event-sync|stage-mic|stage-sync-offset|stage-random-karaoke|stage-catalog|stage-vocal-mode|stage-queue-restore|stage-kick|stage-request|lyrics|v8|stations)$/);
+    const m = path.match(/^\/panel\/guild\/(\d{17,20})\/(state|action|member|meta|config|avatars|members|search|resolve|leave|stage|stage-emote|stage-profile|stage-drink|stage-leave|stage-authorize|stage-event-sync|stage-mic|stage-sync-offset|stage-random-karaoke|stage-catalog|stage-vocal-mode|stage-queue-restore|stage-kick|stage-request|lyrics|v8|stations)$/);
     if (!m) return null;
     const guild = client.guilds.cache.get(m[1]!);
     if (!guild) return [404, { error: 'not_in_guild' }];
@@ -936,7 +938,7 @@ export function buildPanelRoutes(client: Client<true>) {
       const vcName = botVcId ? (guild.channels.cache.get(botVcId)?.name ?? null) : null;
       const lvl = panelLevel(member);
       const isHostOrAdmin = lvl === 'admin' || lvl === 'full' || isManager(member);
-      const isDj = isHostOrAdmin || lvl === 'dj' || mayChangeJingle(member);
+      const isDj = isHostOrAdmin || lvl === 'dj' || mayChangeJingle(member) || member.roles.cache.some(r => /^dj$/i.test(r.name.trim()));
 
       if (policy === 'vc' && !isDj && !inVoice) {
         return [200, {
@@ -1231,6 +1233,18 @@ export function buildPanelRoutes(client: Client<true>) {
         flip: typeof body.flip === 'boolean' ? body.flip : undefined
       });
       return [200, { ok: true, player }];
+    }
+
+    if (method === 'POST' && m[2] === 'stage-drink') {
+      const id = str(body.id, 32);
+      if (!id) return [400, { error: 'invalid_player' }];
+      const drinkId = str(body.drinkId, 32) || 'martini';
+      const actorName = str(body.name, 24) || 'Guest';
+      const result = orderStageDrink(guild.id, id, actorName, drinkId);
+      if (!result.ok) {
+        return [result.error === 'not_enough_coins' ? 402 : 400, result];
+      }
+      return [200, { ...result, menu: BAR_MENU }];
     }
 
     if (method === 'POST' && m[2] === 'stage-leave') {

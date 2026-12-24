@@ -20,7 +20,8 @@ export type StageEmoteType =
   | 'theme'
   | 'mode'
   | 'chat'
-  | 'encore';
+  | 'encore'
+  | 'drink';
 
 export interface AvatarAppearance {
   body: 'male' | 'female';
@@ -74,6 +75,9 @@ export interface StagePlayer {
   donorTier: string | null;
   isPromoter: boolean;
   hasAdWall: boolean;
+  isDj: boolean;
+  coins: number;
+  heldDrink: string | null;
   x: number;
   y: number;
   seatId: string | null;
@@ -107,7 +111,7 @@ interface RoomState {
 }
 
 const VALID_EMOTES = new Set<StageEmoteType>([
-  'jump', 'wave', 'spin', 'confetti', 'dance', 'cheers', 'theme', 'mode', 'chat', 'encore'
+  'jump', 'wave', 'spin', 'confetti', 'dance', 'cheers', 'theme', 'mode', 'chat', 'encore', 'drink'
 ]);
 const VALID_THEMES = new Set(['disco', 'rust', 'cyber', 'lofi', 'festive', 'arcade']);
 const VALID_MODES = new Set<StageMode>(['karaoke', 'party']);
@@ -150,7 +154,7 @@ const HYPE_GAIN: Record<StageEmoteType, number> = {
   theme: 4,
   mode: 4,
   chat: 4,
-  encore: 18
+  encore: 18, drink: 5
 };
 const FEVER_MS = 20_000;
 const ENCORE_MS = 5_500;
@@ -496,6 +500,7 @@ export interface StagePlayerInput {
   donorTier?: string | null;
   isPromoter?: boolean;
   hasAdWall?: boolean;
+  isDj?: boolean;
   x?: number;
   y?: number;
   seatId?: string | null;
@@ -540,17 +545,33 @@ export function upsertStagePlayer(guildId: string, input: StagePlayerInput): Sta
     : (existing?.motto ?? '');
 
   // If this player holds the active Spotlight Mic, keep them anchored on stage-spot unless they explicitly step off!
+  const isDj = input.isDj === true || (input.isDj === undefined && !!existing?.isDj);
   const onSpotlight = r.spotlightUserId === input.id;
   const rawX = typeof input.x === 'number' && Number.isFinite(input.x) ? input.x : (existing?.x ?? (onSpotlight ? 635 : 490));
   const rawY = typeof input.y === 'number' && Number.isFinite(input.y) ? input.y : (existing?.y ?? (onSpotlight ? 312 : 545));
-  const x = Math.max(40, Math.min(1304, Math.round(rawX)));
-  const y = Math.max(220, Math.min(740, Math.round(rawY)));
+  let x = Math.max(40, Math.min(1304, Math.round(rawX)));
+  let y = Math.max(220, Math.min(740, Math.round(rawY)));
 
-  const seatId = input.seatId === null
+  let seatId = input.seatId === null
     ? null
     : (typeof input.seatId === 'string' && /^[a-z0-9-]{2,20}$/.test(input.seatId) ? input.seatId : (existing?.seatId ?? (onSpotlight ? 'stage-spot' : null)));
 
+  // Bartender-only area: nobody can walk behind the bar counter
+  if (isPointBehindBar(x, y, seatId)) {
+    x = 256;
+    y = 400;
+    seatId = null;
+  }
+  // DJ Booth: strictly restricted to Server Admins & DJ roles (spotlight singer keeps stage-spot only)
+  if (!isDj && isPointInDjBooth(x, y, seatId) && !(onSpotlight && seatId === 'stage-spot')) {
+    x = 510;
+    y = 460;
+    seatId = null;
+  }
+
   const flip = typeof input.flip === 'boolean' ? input.flip : (existing?.flip ?? false);
+  const coins = existing ? existing.coins : SESSION_START_COINS;
+  const heldDrink = existing ? existing.heldDrink : null;
 
   const player: StagePlayer = {
     id: input.id,
@@ -566,6 +587,9 @@ export function upsertStagePlayer(guildId: string, input: StagePlayerInput): Sta
     donorTier,
     isPromoter,
     hasAdWall,
+    isDj,
+    coins,
+    heldDrink,
     x,
     y,
     seatId,
@@ -701,5 +725,123 @@ export function getStageRoomSnapshot(guildId: string, sinceId = 0): {
     seq: r.seq,
     events,
     players: [...r.players.values()]
+  };
+}
+
+export interface BarDrinkDef {
+  id: string;
+  name: string;
+  nameTr: string;
+  cost: number;
+  prop: 'prop_cocktail' | 'prop_champagne' | 'prop_bottle';
+  emoji: string;
+  hype: number;
+  desc: string;
+  descTr: string;
+}
+
+export const SESSION_START_COINS = 10;
+
+export const BAR_MENU: readonly BarDrinkDef[] = [
+  { id: 'water',          name: 'Club Water',       nameTr: 'Kulup Suyu',         cost: 0, prop: 'prop_cocktail',  emoji: '💧', hype: 2,  desc: 'Ice-cold hydration (Free)',            descTr: 'Buz gibi su (Ucretsiz)' },
+  { id: 'lager',          name: 'Club Lager',       nameTr: 'Kulup Birasi',       cost: 1, prop: 'prop_bottle',    emoji: '🍺', hype: 4,  desc: 'Crisp golden draft',                   descTr: 'Soguk altin fici' },
+  { id: 'martini',        name: 'Neon Martini',     nameTr: 'Neon Martini',       cost: 1, prop: 'prop_cocktail',  emoji: '🍸', hype: 5,  desc: 'Signature glowing house martini',      descTr: 'Kulubun imza parlayan martinisi' },
+  { id: 'espresso',       name: 'Midnight Espresso',nameTr: 'Gece Espressosu',    cost: 1, prop: 'prop_cocktail',  emoji: '☕', hype: 5,  desc: 'Late-night vocal energy shot',         descTr: 'Gece yarisi sahne enerjisi' },
+  { id: 'sunset',         name: 'Tropical Sunset',  nameTr: 'Tropik Gunbatimi',   cost: 2, prop: 'prop_cocktail',  emoji: '🍹', hype: 6,  desc: 'Sweet citrus party cocktail',          descTr: 'Tatli narenciye parti kokteyli' },
+  { id: 'whiskey',        name: 'Smoky Whiskey',    nameTr: 'Isli Viski',         cost: 2, prop: 'prop_bottle',    emoji: '🥃', hype: 6,  desc: 'Aged oak lounge classic',              descTr: 'Mese fici lounge klasigi' },
+  { id: 'champagne',      name: 'VIP Champagne',    nameTr: 'VIP Sampanya',       cost: 2, prop: 'prop_champagne', emoji: '🥂', hype: 8,  desc: 'Sparkling flute with gold fizz',       descTr: 'Altin kopuklu kadeh' },
+  { id: 'bottle_service', name: 'Bottle Service',   nameTr: 'Sise Servisi',       cost: 4, prop: 'prop_champagne', emoji: '🍾', hype: 14, desc: 'Big cheers & +14% Crowd Hype!',        descTr: 'Buyuk serefe & +%14 Cosku!' }
+];
+
+const BAR_MENU_BY_ID = new Map(BAR_MENU.map(d => [d.id, d]));
+
+const DJ_BOOTH_POLY: readonly [number, number][] = [
+  [540, 185], [935, 185], [935, 365], [540, 365]
+];
+const BAR_BEHIND_POLY: readonly [number, number][] = [
+  [0, 190], [415, 190], [415, 295], [140, 395], [0, 395]
+];
+
+function pointInPoly2D(px: number, py: number, poly: readonly [number, number][]): boolean {
+  let inside = false;
+  for (let i = 0, j = poly.length - 1; i < poly.length; j = i++) {
+    const xi = poly[i]![0], yi = poly[i]![1];
+    const xj = poly[j]![0], yj = poly[j]![1];
+    if (((yi > py) !== (yj > py)) && (px < ((xj - xi) * (py - yi)) / (yj - yi + 1e-6) + xi)) {
+      inside = !inside;
+    }
+  }
+  return inside;
+}
+
+export function isPointBehindBar(x: number, y: number, seatId?: string | null): boolean {
+  return seatId === 'bar-spot' || pointInPoly2D(x, y, BAR_BEHIND_POLY);
+}
+
+export function isPointInDjBooth(x: number, y: number, seatId?: string | null): boolean {
+  if (seatId === 'dj-spot') return true;
+  if (seatId === 'stage-spot') return false;
+  return pointInPoly2D(x, y, DJ_BOOTH_POLY);
+}
+
+export function orderStageDrink(
+  guildId: string,
+  userId: string,
+  actorName: string,
+  drinkId: string
+): { ok: boolean; error?: string; coins: number; heldDrink: string | null; drink?: BarDrinkDef; hype: number; seq: number } {
+  const now = Date.now();
+  const r = getRoom(guildId, now);
+  r.lastActivity = now;
+
+  let player = r.players.get(userId);
+  if (!player) {
+    player = upsertStagePlayer(guildId, { id: userId, name: actorName });
+  }
+
+  if (drinkId === 'none' || drinkId === 'clear') {
+    player.heldDrink = null;
+    player.lastSeen = now;
+    return { ok: true, coins: player.coins, heldDrink: null, hype: Math.round(r.hype), seq: r.seq };
+  }
+
+  const drink = BAR_MENU_BY_ID.get(drinkId);
+  if (!drink) {
+    return { ok: false, error: 'unknown_drink', coins: player.coins, heldDrink: player.heldDrink, hype: Math.round(r.hype), seq: r.seq };
+  }
+  if (player.coins < drink.cost) {
+    return { ok: false, error: 'not_enough_coins', coins: player.coins, heldDrink: player.heldDrink, hype: Math.round(r.hype), seq: r.seq };
+  }
+
+  player.coins = Math.max(0, player.coins - drink.cost);
+  player.heldDrink = drink.id;
+  player.lastSeen = now;
+  r.hype = Math.min(100, r.hype + drink.hype);
+  if (r.hype >= 100 && r.feverUntil < now) {
+    r.feverUntil = now + FEVER_MS;
+    r.hype = 100;
+  }
+
+  const cleanActor = (player.name || actorName || 'Guest').slice(0, 24);
+  r.events.push({
+    id: ++r.seq,
+    at: now,
+    type: 'drink',
+    actorId: userId,
+    actorName: cleanActor,
+    text: `${drink.emoji} ${drink.name}`,
+    color: drink.cost >= 4 ? '#f5c542' : '#00e5ff',
+    x: player.x,
+    y: player.y
+  });
+  if (r.events.length > MAX_EVENTS) r.events.splice(0, r.events.length - MAX_EVENTS);
+
+  return {
+    ok: true,
+    coins: player.coins,
+    heldDrink: player.heldDrink,
+    drink,
+    hype: Math.round(r.hype),
+    seq: r.seq
   };
 }

@@ -9,7 +9,7 @@
  * trusted on its own.
  * Author: Yanoee
  ************************************************************/
-import { GatewayIntentBits, PermissionFlagsBits } from 'discord.js';
+import { ChannelType, GatewayIntentBits, PermissionFlagsBits } from 'discord.js';
 import type { Client, Guild, GuildBasedChannel, GuildMember } from 'discord.js';
 import { LoadType } from 'shoukaku';
 import type { Track } from 'shoukaku';
@@ -146,6 +146,16 @@ function metaView(client: Client, guild: Guild, viewerId: string) {
     featureNeeds: featureNeeds(guild),
     text: channels(TEXT_TYPES, TEXT_NEEDS),
     voice: channels(VOICE_TYPES, VOICE_NEEDS),
+    categories: [...guild.channels.cache.values()]
+      .filter((c): c is Exclude<GuildBasedChannel, { isThread(): true }> & { rawPosition: number } => c.type === ChannelType.GuildCategory && !c.isThread())
+      .sort((a, b) => a.rawPosition - b.rawPosition)
+      .map(c => ({
+        id: c.id,
+        name: c.name,
+        canCreate: !me ? false : c.permissionsFor(me).has(PermissionFlagsBits.ManageChannels),
+        hasVoice: [...guild.channels.cache.values()].some(ch => ch.parentId === c.id && VOICE_TYPES.includes(ch.type))
+      })),
+    maxBitrateKbps: Math.floor((guild.maximumBitrate || 64000) / 1000),
     membersIntent: client.options.intents.has(GatewayIntentBits.GuildMembers),
     locale: guildLocale(guild.id, guild),
     // The panel's language tiles: the /language choice (null = Auto) and what Auto gives here.
@@ -994,7 +1004,11 @@ export function buildPanelRoutes(client: Client<true>) {
             accessRoleId: str(body.accessRoleId, 24) || null,
             hostUserId: str(body.hostUserId, 24) || null,
             inviteChannelId: str(body.inviteChannelId, 24) || null,
-            existingVoiceChannelId: existingVcId
+            existingVoiceChannelId: existingVcId,
+            roomName: str(body.voiceRoomName, 96) || null,
+            categoryId: body.voiceCategoryId === 'none' ? 'none' : (str(body.voiceCategoryId, 24) || null),
+            userLimit: typeof body.voiceUserLimit === 'number' ? body.voiceUserLimit : null,
+            bitrateKbps: typeof body.voiceBitrateKbps === 'number' ? body.voiceBitrateKbps : null
           });
         }
       }

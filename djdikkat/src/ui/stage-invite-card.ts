@@ -864,9 +864,13 @@ export interface StageVoiceRoomOpts {
   hostUserId?: string | null;
   inviteChannelId?: string | null;
   existingVoiceChannelId?: string | null;
+  roomName?: string | null;
+  categoryId?: string | null;
+  userLimit?: number | null;
+  bitrateKbps?: number | null;
 }
 
-/** Auto-create (or update) a dedicated Karaoke/Party voice channel with clean role & host permissions. */
+/** Auto-create (or update) a dedicated Karaoke/Party voice channel with safe intersected permissions. */
 export async function createOrUpdateStageVoiceChannel(
   opts: StageVoiceRoomOpts
 ): Promise<{ ok: boolean; id: string | null; name: string | null; error?: string }> {
@@ -875,66 +879,64 @@ export async function createOrUpdateStageVoiceChannel(
     return { ok: false, id: opts.existingVoiceChannelId ?? null, name: null, error: 'missing_manage_channels' };
   }
 
+  const isAdmin = me.permissions.has(PermissionsBitField.Flags.Administrator);
+  const canSetOverwrites = isAdmin || me.permissions.has(PermissionsBitField.Flags.ManageRoles);
+  const safeBits = (bits: bigint[]): bigint[] => isAdmin ? bits : bits.filter(b => me.permissions.has(b));
+
   const prefix = opts.mode === 'karaoke' ? '🎤' : '🪩';
   const cleanTitle = (opts.title || (opts.mode === 'karaoke' ? 'Karaoke Night' : 'Party Stage')).trim().slice(0, 88);
-  const chanName = `${prefix} ${cleanTitle}`;
+  const customName = (opts.roomName ?? '').trim().slice(0, 96);
+  const chanName = customName || `${prefix} ${cleanTitle}`;
 
-  const botAllow = [
-    PermissionsBitField.Flags.ViewChannel,
-    PermissionsBitField.Flags.Connect,
-    PermissionsBitField.Flags.Speak,
-    PermissionsBitField.Flags.ManageChannels
-  ];
-  if (me.permissions.has(PermissionsBitField.Flags.MoveMembers)) botAllow.push(PermissionsBitField.Flags.MoveMembers);
-  if (me.permissions.has(PermissionsBitField.Flags.MuteMembers)) botAllow.push(PermissionsBitField.Flags.MuteMembers);
-  const overwrites: OverwriteResolvable[] = [{ id: me.id, allow: botAllow }];
+  const overwrites: OverwriteResolvable[] = [];
+  if (canSetOverwrites) {
+    const botAllow = safeBits([
+      PermissionsBitField.Flags.ViewChannel,
+      PermissionsBitField.Flags.Connect,
+      PermissionsBitField.Flags.Speak,
+      PermissionsBitField.Flags.ManageChannels,
+      PermissionsBitField.Flags.MoveMembers,
+      PermissionsBitField.Flags.MuteMembers
+    ]);
+    if (botAllow.length) overwrites.push({ id: me.id, allow: botAllow });
 
-  if (opts.hostUserId && /^\d{17,20}$/.test(opts.hostUserId) && opts.hostUserId !== me.id) {
-    overwrites.push({
-      id: opts.hostUserId,
-      allow: [
+    if (opts.hostUserId && /^\d{17,20}$/.test(opts.hostUserId) && opts.hostUserId !== me.id) {
+      const hostAllow = safeBits([
         PermissionsBitField.Flags.ViewChannel,
         PermissionsBitField.Flags.Connect,
         PermissionsBitField.Flags.Speak,
         PermissionsBitField.Flags.PrioritySpeaker,
         PermissionsBitField.Flags.MuteMembers,
         PermissionsBitField.Flags.MoveMembers
-      ]
-    });
-  }
+      ]);
+      if (hostAllow.length) overwrites.push({ id: opts.hostUserId, allow: hostAllow });
+    }
 
-  const hasTargetRole = opts.accessPolicy === 'role'
-    && !!opts.accessRoleId
-    && /^\d{17,20}$/.test(opts.accessRoleId)
-    && opts.guild.roles.cache.has(opts.accessRoleId);
+    const hasTargetRole = opts.accessPolicy === 'role'
+      && !!opts.accessRoleId
+      && /^\d{17,20}$/.test(opts.accessRoleId)
+      && opts.guild.roles.cache.has(opts.accessRoleId);
 
-  if (hasTargetRole && opts.accessRoleId) {
-    overwrites.push(
-      {
-        id: opts.guild.id,
-        deny: [PermissionsBitField.Flags.Connect]
-      },
-      {
-        id: opts.accessRoleId,
-        allow: [
-          PermissionsBitField.Flags.ViewChannel,
-          PermissionsBitField.Flags.Connect,
-          PermissionsBitField.Flags.Speak,
-          PermissionsBitField.Flags.UseVAD,
-          PermissionsBitField.Flags.Stream
-        ]
-      }
-    );
-  } else {
-    overwrites.push({
-      id: opts.guild.id,
-      allow: [
+    if (hasTargetRole && opts.accessRoleId) {
+      const denyAll = safeBits([PermissionsBitField.Flags.Connect]);
+      const roleAllow = safeBits([
+        PermissionsBitField.Flags.ViewChannel,
+        PermissionsBitField.Flags.Connect,
+        PermissionsBitField.Flags.Speak,
+        PermissionsBitField.Flags.UseVAD,
+        PermissionsBitField.Flags.Stream
+      ]);
+      if (denyAll.length) overwrites.push({ id: opts.guild.id, deny: denyAll });
+      if (roleAllow.length) overwrites.push({ id: opts.accessRoleId, allow: roleAllow });
+    } else {
+      const everyoneAllow = safeBits([
         PermissionsBitField.Flags.ViewChannel,
         PermissionsBitField.Flags.Connect,
         PermissionsBitField.Flags.Speak,
         PermissionsBitField.Flags.UseVAD
-      ]
-    });
+      ]);
+      if (everyoneAllow.length) overwrites.push({ id: opts.guild.id, allow: everyoneAllow });
+    }
   }
 
   // Update existing voice room in place if one was already created for this event
@@ -945,40 +947,80 @@ export async function createOrUpdateStageVoiceChannel(
       try {
         await existing.edit({
           name: chanName,
-          permissionOverwrites: overwrites,
+          ...(overwrites.length ? { permissionOverwrites: overwrites } : {}),
           reason: 'DJ DIKKAT Stage event updated'
         });
         return { ok: true, id: existing.id, name: existing.name };
       } catch (err) {
+        console.warn('[STAGE-VC] edit failed:', err instanceof Error ? err.message : err);
         return { ok: false, id: existing.id, name: existing.name, error: err instanceof Error ? err.message : 'vc_edit_failed' };
       }
     }
   }
 
-  // Pick a neat parent category: match the invite text channel's category, or an existing voice category
+  // Pick parent category: explicit selection -> existing voice category -> invite channel category
   let parentId: string | undefined;
-  if (opts.inviteChannelId && /^\d{17,20}$/.test(opts.inviteChannelId)) {
-    const refCh = opts.guild.channels.cache.get(opts.inviteChannelId);
-    if (refCh && 'parentId' in refCh && refCh.parentId) parentId = refCh.parentId;
-  }
-  if (!parentId) {
+  if (opts.categoryId === 'none') {
+    parentId = undefined;
+  } else if (opts.categoryId && /^\d{17,20}$/.test(opts.categoryId)) {
+    const cat = opts.guild.channels.cache.get(opts.categoryId);
+    if (cat && cat.type === ChannelType.GuildCategory) parentId = cat.id;
+  } else {
     const sampleVc = opts.guild.channels.cache.find(c => c.type === ChannelType.GuildVoice && !!c.parentId);
-    if (sampleVc && 'parentId' in sampleVc && sampleVc.parentId) parentId = sampleVc.parentId;
+    if (sampleVc && 'parentId' in sampleVc && sampleVc.parentId) {
+      parentId = sampleVc.parentId;
+    } else if (opts.inviteChannelId && /^\d{17,20}$/.test(opts.inviteChannelId)) {
+      const refCh = opts.guild.channels.cache.get(opts.inviteChannelId);
+      if (refCh && 'parentId' in refCh && refCh.parentId) parentId = refCh.parentId;
+    }
   }
 
-  const maxBitrate = Math.min(opts.guild.maximumBitrate || 64000, 96000);
+  const guildMaxBitrate = opts.guild.maximumBitrate || 64000;
+  const requestedBitrate = typeof opts.bitrateKbps === 'number' && opts.bitrateKbps >= 8
+    ? Math.round(opts.bitrateKbps * 1000)
+    : Math.min(guildMaxBitrate, 96000);
+  const bitrate = Math.max(8000, Math.min(guildMaxBitrate, requestedBitrate));
+  const userLimit = typeof opts.userLimit === 'number' && opts.userLimit >= 0 && opts.userLimit <= 99
+    ? Math.floor(opts.userLimit)
+    : 0;
+
+  const basePayload = {
+    name: chanName,
+    type: ChannelType.GuildVoice as const,
+    bitrate,
+    userLimit,
+    reason: 'DJ DIKKAT Stage event auto-created voice room'
+  };
+
   try {
     const created = await opts.guild.channels.create({
-      name: chanName,
-      type: ChannelType.GuildVoice,
+      ...basePayload,
       parent: parentId,
-      bitrate: maxBitrate,
-      permissionOverwrites: overwrites,
-      reason: 'DJ DIKKAT Stage event auto-created voice room'
+      ...(overwrites.length ? { permissionOverwrites: overwrites } : {})
     });
     return { ok: true, id: created.id, name: created.name };
-  } catch (err) {
-    return { ok: false, id: null, name: null, error: err instanceof Error ? err.message : 'vc_create_failed' };
+  } catch (err1) {
+    console.warn('[STAGE-VC] create with overwrites failed, retrying without overwrites:', err1 instanceof Error ? err1.message : err1);
+    try {
+      const created = await opts.guild.channels.create({
+        ...basePayload,
+        parent: parentId
+      });
+      return { ok: true, id: created.id, name: created.name };
+    } catch (err2) {
+      if (parentId) {
+        console.warn('[STAGE-VC] create inside category failed, retrying top-level:', err2 instanceof Error ? err2.message : err2);
+        try {
+          const created = await opts.guild.channels.create(basePayload);
+          return { ok: true, id: created.id, name: created.name };
+        } catch (err3) {
+          console.warn('[STAGE-VC] top-level create failed:', err3 instanceof Error ? err3.message : err3);
+          return { ok: false, id: null, name: null, error: err3 instanceof Error ? err3.message : 'vc_create_failed' };
+        }
+      }
+      console.warn('[STAGE-VC] create failed:', err2 instanceof Error ? err2.message : err2);
+      return { ok: false, id: null, name: null, error: err2 instanceof Error ? err2.message : 'vc_create_failed' };
+    }
   }
 }
 

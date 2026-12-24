@@ -51,9 +51,10 @@ export const stats: Command = {
     // editReply resolves to the real Message (reply()'s InteractionResponse carries the interaction id).
     const message = await interaction.editReply(buildStatsChannelMessage(guildId, guildLocale(guildId, interaction.guild)));
     setStatsMessage(guildId, channelId, message.id);
-    setTimeout(() => {
+    setTimeout(async () => {
       if (peekState(guildId)?.current) return;
-      message.delete().catch(() => {});
+      const fresh = await message.fetch().catch(() => null);
+      if (fresh && !fresh.pinned) await fresh.delete().catch(() => {});
       if (getStatsMessage(guildId).messageId === message.id) clearStatsMessage(guildId);
     }, STATS_AUTO_DELETE_MS);
   }

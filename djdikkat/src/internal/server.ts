@@ -13,9 +13,7 @@ import type { Client, PresenceData, PresenceStatusData } from 'discord.js';
 import {
   announceProgress, sendAnnouncement, sendSetupCard, startCustomToAll, startWelcomeAll, welcomeAllProgress
 } from '../services/announcement.ts';
-import { launchPlan, launchStatus, sendLaunchPreview, startLaunch, stopLaunch } from '../services/launch.ts';
-import { djModePlan, djModeStatus, sendDjPreview, startDjMode } from '../services/dj-mode.ts';
-import { sendUpdatePreview, startUpdatePost, stopUpdatePost, updatePostPlan, updatePostStatus } from '../services/update-post.ts';
+import { buildFestivePost, festivePostPlan, festivePostStatus, startFestivePost, stopFestivePost } from '../services/festive-post.ts';
 import { cleanDms, scanAndCleanDms } from '../services/dm-store.ts';
 import { getGuildMemory, getGuildMessagesRaw, resetGuildMemory, resetGuildHistory, resetGuildMessages, setGuildSettings } from '../services/memory.ts';
 import { getGuildStatsRaw } from '../services/stats.ts';
@@ -230,6 +228,12 @@ function buildRoutes(client: Client<true>) {
     // Is the bot up, connected to NodeLink and actually playing songs? (music/health.ts counts starts and failures.)
     'GET /health': () => [200, {
       ok: true,
+      discord: {
+        ready: client.isReady(),
+        wsStatus: client.ws.status,
+        ping: client.ws.ping,
+        guilds: client.guilds.cache.size
+      },
       node: { connected: isNodeConnected() },
       playing: getPlayingCount(),
       inVoice: getActiveVoiceCount(),
@@ -247,7 +251,6 @@ function buildRoutes(client: Client<true>) {
     // Anything running that a restart would cut off. The updater won't switch NodeLink while busy (unless forced).
     'GET /busy': () => {
       const jobs = {
-        launch: launchStatus().running, djMode: djModeStatus().running, updatePost: updatePostStatus().running,
         announce: announceProgress().running, welcomeAll: welcomeAllProgress().running
       };
       return [200, { busy: Object.values(jobs).some(Boolean), playing: getPlayingCount(), jobs }];
@@ -308,6 +311,12 @@ function buildRoutes(client: Client<true>) {
     // card — even across a restart mid-maintenance.
     // `message` is the admin's own text (null = the translated default, shown as `defaultMessage`),
     // so saving the form unchanged never stores the English default as a custom message.
+    'GET /theme': () => [200, { theme: getConfig('theme') ?? 'normal' }],
+    'POST /theme': ({ theme }) => {
+      if (theme !== 'normal' && theme !== 'festive') return [400, { error: 'Invalid theme' }];
+      setConfig('theme', theme);
+      return [200, { theme }];
+    },
     'GET /maintenance': () => [200, { ...maintenanceView(), defaultMessage: maintenanceMessage('en') }],
     'POST /maintenance': ({ enabled, message }) => {
       const was = getMaintenance().enabled;
@@ -361,14 +370,6 @@ function buildRoutes(client: Client<true>) {
     'POST /clean-dms': async () => [200, await cleanDms(client)],
     'POST /scan-clean-dms': async () => [200, await scanAndCleanDms(client)],
 
-    // v6 launch. Nothing is sent without confirm "LAUNCH"; dryRun only reports what would happen.
-    'GET /launch': async () => [200, { status: launchStatus(), plan: await launchPlan(client) }],
-    'POST /launch': async ({ confirm, dryRun }) => {
-      if (dryRun === true) return [200, { dryRun: true, plan: await launchPlan(client) }];
-      if (confirm !== 'LAUNCH') return [400, { error: 'Send {"confirm":"LAUNCH"} to start (or {"dryRun":true}).' }];
-      return startLaunch(client) ? [202, { started: true, plan: await launchPlan(client) }] : [409, { error: 'Already running', status: launchStatus() }];
-    },
-    'POST /launch/stop': () => { stopLaunch(); return [200, { stopping: true, status: launchStatus() }]; },
     // The setup card for one server, DMed to one user (the owner checking it).
     'POST /preview/setup': async ({ guildId, userId }) => {
       const guild = typeof guildId === 'string' ? client.guilds.cache.get(guildId) : undefined;
@@ -388,37 +389,20 @@ function buildRoutes(client: Client<true>) {
       await user.send(await buildDonationCard(guild?.id ?? null, lang));
       return [200, { dm: 'sent', locale: lang, guildId: guild?.id ?? null }];
     },
-    // One server's launch messages to one channel / one user, for checking before the real run.
-    'POST /launch/preview': async ({ guildId, channelId, userId, activate, postToUser }) => {
-      if (typeof guildId !== 'string') return [400, { error: 'guildId required' }];
-      return [200, await sendLaunchPreview(client, {
-        guildId, activate: activate !== false, postToUser: postToUser === true,
-        channelId: typeof channelId === 'string' ? channelId : undefined, userId: typeof userId === 'string' ? userId : undefined
-      })];
+    'POST /festive-post/preview': async ({ guildId, userId, locale }) => {
+      if (typeof userId !== 'string' || !/^\d{17,20}$/.test(userId)) return [400, { error: 'userId required' }];
+      const loc = locale === 'tr' ? 'tr' : 'en';
+      const g = typeof guildId === 'string' ? guildId : '0';
+      const msg = await (await client.users.fetch(userId)).send(await buildFestivePost(g, loc));
+      return [200, { result: 'sent', id: msg.id }];
     },
-    // DJ mode for servers without their own rules: GET = the plan, POST dryRun / confirm "DJ", preview = the admin DM to one user.
-    'GET /dj-mode': async () => [200, { status: djModeStatus(), plan: djModePlan(client) }],
-    'POST /dj-mode': async ({ confirm, dryRun }) => {
-      if (dryRun === true) return [200, { dryRun: true, plan: djModePlan(client) }];
-      if (confirm !== 'DJ') return [400, { error: 'Send {"confirm":"DJ"} to start (or {"dryRun":true}).' }];
-      return startDjMode(client) ? [202, { started: true }] : [409, { error: 'Already running', status: djModeStatus() }];
+    'GET /festive-post/status': () => [200, { ...festivePostStatus(), plan: festivePostPlan(client) }],
+    'POST /festive-post/send': ({ confirm, dryRun }) => {
+      if (dryRun === true) return [200, { dryRun: true, plan: festivePostPlan(client) }];
+      if (confirm !== 'FESTIVE') return [400, { error: 'Send {"confirm":"FESTIVE"} to start.' }];
+      return startFestivePost(client) ? [202, { started: true, plan: festivePostPlan(client) }] : [409, { error: 'Already running', status: festivePostStatus() }];
     },
-    'POST /dj-mode/preview': async ({ guildId, userId }) => {
-      if (typeof guildId !== 'string' || typeof userId !== 'string') return [400, { error: 'guildId and userId required' }];
-      return [200, { dm: await sendDjPreview(client, guildId, userId) }];
-    },
-    // "What's new" post in every server's channel: GET = the plan, POST dryRun / confirm "UPDATE", preview = DM to one user.
-    'GET /update-post': async () => [200, { status: updatePostStatus(), plan: updatePostPlan(client) }],
-    'POST /update-post': async ({ confirm, dryRun }) => {
-      if (dryRun === true) return [200, { dryRun: true, plan: updatePostPlan(client) }];
-      if (confirm !== 'UPDATE') return [400, { error: 'Send {"confirm":"UPDATE"} to start (or {"dryRun":true}).' }];
-      return startUpdatePost(client) ? [202, { started: true }] : [409, { error: 'Already running', status: updatePostStatus() }];
-    },
-    'POST /update-post/stop': () => { stopUpdatePost(); return [200, { stopping: updatePostStatus().running, status: updatePostStatus() }]; },
-    'POST /update-post/preview': async ({ guildId, userId }) => {
-      if (typeof guildId !== 'string' || typeof userId !== 'string') return [400, { error: 'guildId and userId required' }];
-      return [200, { dm: await sendUpdatePreview(client, guildId, userId) }];
-    },
+    'POST /festive-post/stop': () => { stopFestivePost(); return [200, { stopping: festivePostStatus().running, status: festivePostStatus() }]; },
     // The setup card DMed to every server's admin, in the background (one per second); GET = progress.
     'POST /welcome-all': () => startWelcomeAll(client) ? [202, { started: true }] : [409, { error: 'already_running' }],
     'GET /welcome-all': () => [200, welcomeAllProgress()],

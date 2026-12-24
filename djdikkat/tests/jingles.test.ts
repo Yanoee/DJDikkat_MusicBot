@@ -5,11 +5,11 @@ import { JINGLE_MAX_MS, isJingleLink, jingleFor, stockJingles } from '../src/mus
 
 const ON = { jingles: true, jingleUrl: null };
 
-test('stockJingles: three absolute paths inside NodeLink local-music/jingles', () => {
+test('stockJingles: three local:jingles identifiers inside NodeLink local-music/jingles', () => {
   const ids = stockJingles();
   assert.equal(ids.length, 3);
   assert.equal(new Set(ids).size, 3);
-  for (const id of ids) assert.match(id, /^\/home\/apps\/nodelink\/local-music\/jingles\/dj-[a-z]+\.wav$/);
+  for (const id of ids) assert.match(id, /^local:jingles\/dj-[a-z]+\.wav$/);
   assert.deepEqual(ids.map((id) => id.split('/').pop()), ['dj-classic.wav', 'dj-electro.wav', 'dj-cinematic.wav']);
 });
 

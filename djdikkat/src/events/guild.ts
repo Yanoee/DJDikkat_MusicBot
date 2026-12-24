@@ -8,7 +8,8 @@
  ************************************************************/
 import type { Client, Guild, VoiceState } from 'discord.js';
 import { peekState } from '../music/state.ts';
-import { disconnectGuild } from '../music/player.ts';
+import { disconnectGuild, togglePause } from '../music/player.ts';
+import { getV8Settings } from '../services/v8-settings.ts';
 import { keepsVoice } from '../music/home.ts';
 import { sendAnnouncement, sendSetupCard } from '../services/announcement.ts';
 import { enableDefaultWelcome } from '../services/greeting.ts';
@@ -76,6 +77,9 @@ export function catchUpMissedJoins(client: Client<true>, lastAliveAt: number | n
 /** How long the bot stays after the last human left, in case they come back (a reconnect, a channel hop). */
 export const LAST_HUMAN_GRACE_MS = 30_000;
 const leaveTimers = new Map<string, NodeJS.Timeout>(); // guildId -> pending leave
+const idlePauseTimers = new Map<string, NodeJS.Timeout>();
+const idleAutoPaused = new Set<string>();
+const SMART_IDLE_PAUSE_MS = 5 * 60_000;
 
 export async function onVoiceStateUpdate(newState: VoiceState): Promise<void> {
   const guild = newState.guild;
@@ -88,6 +92,33 @@ export async function onVoiceStateUpdate(newState: VoiceState): Promise<void> {
   const humans = channel.members.filter(m => !m.user.bot).size;
   console.debug(`[VOICE] guild=${guild.id} channel=${channel.id} humans=${humans}`);
   if (keepsVoice(guild.id, channel.id)) return cancelLeave(guild.id); // the home server's 24/7 channel never leaves (music/home.ts)
+
+  // Free 24/7 Stay-in-VC Mode with Smart Idle Saver (0 CPU/bandwidth while VC is empty)
+  if (getV8Settings(guild.id).stay247.enabled) {
+    cancelLeave(guild.id);
+    if (humans > 0) {
+      const pt = idlePauseTimers.get(guild.id);
+      if (pt) { clearTimeout(pt); idlePauseTimers.delete(guild.id); }
+      if (idleAutoPaused.delete(guild.id) && state.current && state.paused) {
+        void togglePause(guild.id).catch(() => {});
+      }
+      return;
+    }
+    if (state.current && !state.paused && !idlePauseTimers.has(guild.id)) {
+      const pt = setTimeout(() => {
+        idlePauseTimers.delete(guild.id);
+        const cur = peekState(guild.id);
+        if (!cur?.player || !cur.current || cur.paused || !cur.voiceChannelId) return;
+        const room = guild.channels.cache.get(cur.voiceChannelId);
+        if (!room?.isVoiceBased() || room.members.some(m => !m.user.bot)) return;
+        idleAutoPaused.add(guild.id);
+        void togglePause(guild.id).catch(() => {});
+      }, SMART_IDLE_PAUSE_MS);
+      pt.unref?.();
+      idlePauseTimers.set(guild.id, pt);
+    }
+    return;
+  }
   if (humans > 0) return cancelLeave(guild.id);
   if (leaveTimers.has(guild.id)) return;
   console.debug(`[VOICE] guild=${guild.id} — last human left, leaving in ${LAST_HUMAN_GRACE_MS / 1000}s unless someone comes back`);

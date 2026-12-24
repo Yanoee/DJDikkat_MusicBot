@@ -1,8 +1,8 @@
 /************************************************************
  * DJ DIKKAT - Music Bot
  * ClientReady
- * Command deploy, presence, internal API, card icons, stale card cleanup
- * and the hourly announcement sweep.
+ * Command deploy, presence, internal API, card icons, stale card cleanup,
+ * stage event monitor, and the hourly announcement sweep.
  * Author: Yanoee
  ************************************************************/
 import type { Client } from 'discord.js';
@@ -17,6 +17,11 @@ import { startInternalServer, startPresence } from '../internal/server.ts';
 import * as memory from '../services/memory.ts';
 import { restoreAfterRestart } from '../music/resume.ts';
 import { startHome } from '../music/home.ts';
+import { getV8Settings, listStay247Guilds } from '../services/v8-settings.ts';
+import { syncAllRequestChannelCards } from '../music/request-channel.ts';
+import { startStageEventMonitor } from '../ui/stage-invite-card.ts';
+import { getState, peekState } from '../music/state.ts';
+import { pickNode } from '../music/player.ts';
 import { migrateRadioRule, migrateTransitionsRule } from '../services/access.ts';
 import { getConfig, setConfig } from '../services/config-store.ts';
 import { startHeartbeat } from '../lib/logger.ts';
@@ -54,31 +59,59 @@ export async function onReady(client: Client<true>): Promise<void> {
     console.log(`📻 Radio rule copied from autoplay for ${copied} server(s)`);
   });
 
-  // Internal API + heartbeat first: the directory sync below walks
-  // every guild one by one and can take a while.
   await step('internal server', () => startInternalServer(client, config.internal.port));
   await step('heartbeat', () => startHeartbeat(client, getActiveVoiceCount));
 
   await step('card icons', () => loadCardIcons(client));
-  await step('stale card cleanup', () => cleanupStaleCards(client));
-  // After the card cleanup (servers that come back get a fresh card) and
-  // before the slow directory sync: NodeLink keeps our players only 60 s.
   await step('playback restore', () => restoreAfterRestart(client));
-  // After the resume: the home server's 24/7 channel starts (its card was kept by the cleanup).
+  await step('stale card cleanup', () => cleanupStaleCards(client));
+  await step('request channel sync', () => syncAllRequestChannelCards(client));
   await step('home channel', () => startHome(client));
+  await step('24/7 voice restore', async () => {
+    const node = pickNode(client);
+    if (!node) return;
+    const list = listStay247Guilds(client.guilds.cache.keys());
+    let joined = 0;
+    for (const { guildId, channelId } of list) {
+      if (peekState(guildId)?.player) continue;
+      const guild = client.guilds.cache.get(guildId);
+      const ch = guild?.channels.cache.get(channelId);
+      if (!guild || !ch?.isVoiceBased()) continue;
+      const state = getState(guildId);
+      state.client = client;
+      state.voiceChannelId = channelId;
+      const player = await client.shoukaku.joinVoiceChannel({
+        guildId, channelId, shardId: guild.shardId, deaf: true
+      }).catch(() => null);
+      if (player) {
+        state.player = player;
+        joined++;
+      }
+    }
+    if (joined > 0) console.log(`🔄 Restored 24/7 voice connection in ${joined} server(s)`);
+  });
   await step('guild directory sync', () => memory.syncAllGuildInfo(client));
   await step('stale stats cleanup', () => cleanupStaleStats(client));
+  await step('stage event monitor', () => startStageEventMonitor(client));
   await step('announcement schedule', () => { scheduleAnnouncements(() => announceAll(client)); });
 }
 
 async function cleanupStaleCards(client: Client): Promise<void> {
-  // The home server's card stays: music/home.ts edits it in its 24/7 channel (or removes it with no layout).
-  const saved = memory.getAllSavedUiMessages().filter(m => m.guildId !== config.homeGuildId);
+  const saved = memory.getAllSavedUiMessages().filter(m => {
+    if (m.guildId === config.homeGuildId) return false;
+    const live = peekState(m.guildId);
+    if (live?.player || live?.current) return false;
+    const rc = getV8Settings(m.guildId).requestChannel;
+    if (rc.messageId && rc.messageId === m.messageId) return false;
+    return true;
+  });
+  let deleted = 0;
   for (const { guildId, channelId, messageId } of saved) {
-    await deleteMessage(client, channelId, messageId);
+    const removed = await deleteMessage(client, channelId, messageId, { guildId });
+    if (removed) deleted++;
     memory.clearUiMessage(guildId);
   }
-  if (saved.length) console.log(`🧹 Cleaned up ${saved.length} stale card(s) from previous session`);
+  if (saved.length) console.log(`🧹 Checked ${saved.length} stale card(s) from previous session (${deleted} cleaned)`);
 }
 
 function cleanupStaleStats(client: Client): void {
@@ -89,7 +122,8 @@ function cleanupStaleStats(client: Client): void {
     const remaining = Math.max(0, STATS_AUTO_DELETE_MS - elapsed);
     if (remaining) scheduled++;
     setTimeout(async () => {
-      await deleteMessage(client, channelId, messageId);
+      if (peekState(guildId)?.current) return;
+      await deleteMessage(client, channelId, messageId, { guildId });
       memory.clearStatsMessage(guildId);
     }, remaining);
   }
@@ -98,8 +132,6 @@ function cleanupStaleStats(client: Client): void {
   if (scheduled) console.log(`📊 Scheduled cleanup for ${scheduled} stats card(s) (within 3 min window)`);
 }
 
-// Runs hourly, never at startup; sendAnnouncement skips guilds that already got
-// one in the last 7 days.
 async function announceAll(client: Client): Promise<void> {
   for (const guild of client.guilds.cache.values()) {
     await sendAnnouncement(guild).catch(err => console.error(`Failed to announce in guild ${guild.id}:`, err));

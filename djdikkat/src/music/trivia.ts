@@ -43,7 +43,7 @@ import { cleanTitle } from './autoplay.ts';
  * - `born`       { artist, year }                  the (solo) artist was born in `year`
  * - `genre`      { artist, genre }                 Spotify's genre tag for the artist, lowercase English ("turkish pop")
  */
-export type FactKind = 'released' | 'album' | 'soundtrack' | 'composer' | 'origin' | 'born' | 'genre';
+export type FactKind = 'released' | 'album' | 'soundtrack' | 'composer' | 'origin' | 'born' | 'genre' | 'formed' | 'hit' | 'fresh';
 export interface Fact { kind: FactKind; data: Record<string, string> }
 
 /** The bits of a track trivia looks at (a shoukaku Track fits). */
@@ -255,6 +255,10 @@ export function songFacts(page: WikiPage, songs: string[], artists: string[]): {
   if (album && (textKey(album) === textKey(title) || /\b(?:single|song)\b/i.test(album))) album = null;
   if (year) facts.push({ kind: 'released', data: { title, artist, year } });
   if (album) facts.push({ kind: 'album', data: albumYear ? { title, artist, album, year: albumYear } : { title, artist, album } });
+  const hitReason = page.lang === 'tr'
+    ? (/grammy/i.test(text) ? 'grammy' : /eurovision/i.test(text) ? 'eurovision' : /(?:bir numara|1 numara|liste başı)/i.test(text) ? 'chart' : null)
+    : (/grammy award/i.test(text) ? 'grammy' : /eurovision/i.test(text) ? 'eurovision' : /(?:number one|no.s*1|#1|topped the charts?)/i.test(text) ? 'chart' : null);
+  if (hitReason) facts.push({ kind: 'hit', data: { title, artist, reason: hitReason } });
   return { facts, album };
 }
 
@@ -328,13 +332,19 @@ export function artistFacts(page: WikiPage, artist: string, locale: Locale): Fac
   if (locale === 'en' && page.lang !== 'en') nationality = null;
   const name = base;
   if (nationality && role) facts.push({ kind: 'origin', data: { artist: name, nationality, role } });
-  // Birth year for people only (a band "formed in" isn't "born").
+  // Birth year for people; formation year for bands/duos.
   if (role && role !== 'band') {
     const born = page.lang === 'tr'
       ? text.match(/\(\s*d\.\s*(?:\d{1,2}\s+\S+\s+)?(\d{4})\b/u)?.[1]
       : desc.match(/\(born (\d{4})\)/)?.[1] ?? text.slice(0, 250).match(/\bborn (?:(?:\d{1,2} )?[A-Z][a-z]+ (?:\d{1,2}, )?)?(\d{4})\b/)?.[1];
     const year = YEAR(born);
     if (year) facts.push({ kind: 'born', data: { artist: name, year } });
+  } else if (role === 'band') {
+    const formed = page.lang === 'tr'
+      ? text.match(/\b(\d{4})\s+(?:yılında\s+)?(?:[\p{L}\s,'’]{0,40}?)kurul(?:an|muş|du)/u)?.[1]
+      : text.match(/\bformed\s+(?:in\s+[\p{L}\s,.-]{2,40}?\s+)?in\s+(\d{4})\b/iu)?.[1];
+    const year = YEAR(formed);
+    if (year) facts.push({ kind: 'formed', data: { artist: name, year } });
   }
   return facts;
 }
@@ -342,7 +352,7 @@ export function artistFacts(page: WikiPage, artist: string, locale: Locale): Fac
 // ── Spotify extraction (pure, exported for tests) ────────────
 
 export interface SpotifyFullTrack {
-  id?: string; name?: string; duration_ms?: number;
+  id?: string; name?: string; duration_ms?: number; popularity?: number;
   artists?: { id?: string; name?: string }[];
   album?: { name?: string; album_type?: string; release_date?: string; release_date_precision?: string };
 }
@@ -368,6 +378,8 @@ export function spotifyFacts(item: SpotifyFullTrack, genres: string[]): Fact[] {
     facts.push({ kind: 'album', data: year ? { title, artist, album: albumName, year } : { title, artist, album: albumName } });
   }
   if (year && (type === 'single' || albumIsSong)) facts.push({ kind: 'released', data: { title, artist, year } });
+  if (year && Number(year) >= new Date().getUTCFullYear() - 1) facts.push({ kind: 'fresh', data: { title, artist, year } });
+  if (typeof item.popularity === 'number' && item.popularity >= 78) facts.push({ kind: 'hit', data: { title, artist, reason: 'popular' } });
   const genre = genres.map(g => g.trim().toLowerCase()).find(g => /^[a-z0-9][a-z0-9 &'-]{2,29}$/.test(g));
   if (genre) facts.push({ kind: 'genre', data: { artist, genre } });
   return facts;
@@ -385,7 +397,7 @@ const asTrack = (item: SpotifyFullTrack): Track => ({
 
 // ── Merge + rotation (pure, exported for tests) ──────────────
 
-const ORDER: FactKind[] = ['soundtrack', 'album', 'released', 'composer', 'origin', 'born', 'genre'];
+const ORDER: FactKind[] = ['soundtrack', 'hit', 'fresh', 'album', 'released', 'composer', 'formed', 'origin', 'born', 'genre'];
 
 /**
  * One fact per kind. Wikipedia wins over Spotify (Spotify dates are often a

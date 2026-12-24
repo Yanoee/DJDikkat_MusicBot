@@ -133,7 +133,10 @@ test('artist page: nationality in the locale, role, birth year', () => {
     { kind: 'born', data: { artist: 'Tarkan', year: '1972' } }
   ]);
   const queen = enPage({ title: 'Queen (band)', description: 'British rock band', extract: 'Queen are a British rock band formed in London in 1970.' });
-  assert.deepEqual(artistFacts(queen, 'Queen', 'en'), [{ kind: 'origin', data: { artist: 'Queen', nationality: 'British', role: 'band' } }]);
+  assert.deepEqual(artistFacts(queen, 'Queen', 'en'), [
+    { kind: 'origin', data: { artist: 'Queen', nationality: 'British', role: 'band' } },
+    { kind: 'formed', data: { artist: 'Queen', year: '1970' } }
+  ]);
   // Wrong page for the name, or a demonym we can't say in Turkish: nothing.
   assert.deepEqual(artistFacts(enPage({ title: 'Queen (chess)', description: 'Chess piece' }), 'Queen', 'en'), []);
   assert.deepEqual(artistFacts(enPage({ title: 'X', description: 'Martian singer' }), 'X', 'tr'), []);
@@ -333,4 +336,23 @@ test('getFact: each server keeps its own rotation', async () => {
   assert.equal((await trivia.getFact(b, 'en', 'g2'))?.kind, 'album');
   // Server 1 again, on a fresh upload: the kind it just heard is skipped.
   assert.equal((await trivia.getFact(c, 'en', 'g1'))?.kind, 'genre');
+});
+
+test('artistFacts: extracts TR band formed year', () => {
+  const trBand = artistFacts({
+    title: 'Duman', description: 'Türk rock grubu',
+    extract: 'Duman, 1999 yılında İstanbul\'da kurulan Türk rock müzik grubudur.', lang: 'tr'
+  }, 'Duman', 'tr');
+  assert.ok(trBand.some(f => f.kind === 'formed' && f.data.year === '1999'));
+});
+
+test('spotifyFacts: detects hit (popularity >= 78) and fresh releases', () => {
+  const thisYear = String(new Date().getUTCFullYear());
+  const facts = spotifyFacts({
+    id: 'sp1', name: 'New Anthem', duration_ms: 200_000, popularity: 85,
+    artists: [{ id: 'a1', name: 'Star Artist' }],
+    album: { name: 'New Anthem', album_type: 'single', release_date: thisYear + '-06-15', release_date_precision: 'day' }
+  }, ['pop']);
+  assert.ok(facts.some(f => f.kind === 'hit' && f.data.reason === 'popular'));
+  assert.ok(facts.some(f => f.kind === 'fresh' && f.data.year === thisYear));
 });

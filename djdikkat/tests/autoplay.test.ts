@@ -51,7 +51,7 @@ const NOW = 1_800_000_000_000;
 
 // ── pickSeeds ────────────────────────────────────────────────
 
-test('pickSeeds: max 3 from the last 30 min, newest first, weights 1 / 0.6 / 0.35', () => {
+test('pickSeeds: max 3 from the last 30 min, newest first, weights 1 / 0.72 / 0.5', () => {
   const a = queued(track('Song A', 'Artist A'));
   const b = queued(track('Song B', 'Artist B'));
   const c = queued(track('Song C', 'Artist C'));
@@ -64,7 +64,7 @@ test('pickSeeds: max 3 from the last 30 min, newest first, weights 1 / 0.6 / 0.3
   ];
   const seeds = pickSeeds(requested, NOW);
   assert.deepEqual(seeds.map(s => s.track.info.title), ['Song A', 'Song B', 'Song C']);
-  assert.deepEqual(seeds.map(s => s.weight), [1, 0.6, 0.35]);
+  assert.deepEqual(seeds.map(s => s.weight), [1, 0.72, 0.5]);
 });
 
 test('pickSeeds: songs older than 30 min are left out', () => {
@@ -643,4 +643,31 @@ test('noRepeatSince: the window never reaches back past a history reset', () => 
   assert.equal(noRepeatSince(now, 6, '2026-12-04T10:00:00.000Z'), now - 2 * 3_600_000);
   // Reset before the window: the window as usual.
   assert.equal(noRepeatSince(now, 6, '2026-12-01T00:00:00.000Z'), sixHours);
+});
+
+test('pickSeeds: short meme clips (<45s) do not hijack seeds when real songs exist', () => {
+  const realSong = queued(track('Yolcu', 'Neşet Ertaş', { seconds: 240 }));
+  const memeClip = queued(track('xQc yelling at AI', 'ClipChannel', { seconds: 22 }));
+  const seeds = pickSeeds([
+    { track: realSong, at: NOW - 2 * MIN },
+    { track: memeClip, at: NOW - 10_000 }
+  ], NOW);
+  assert.equal(seeds.length, 1);
+  assert.equal(seeds[0]!.track.info.title, 'Yolcu');
+});
+
+test('variantsOf: catches remix, live/canli, mashup, speed up, Turkish variants', () => {
+  assert.ok(variantsOf('Smalltown Boy (Aleteo Remix)').has('remix'));
+  assert.ok(variantsOf('Zaman Zaman (Canlı Kayıtlar 2019)').has('live'));
+  assert.ok(variantsOf('Song (Speed Up)').has('sped'));
+  assert.ok(variantsOf('Şarkı (Hızlandırılmış)').has('sped'));
+  assert.ok(variantsOf('Şarkı (Yavaşlatılmış)').has('slowed'));
+  assert.ok(variantsOf('Track Mashup 2026').has('mashup'));
+});
+
+test('detectLanguage: detects French, Spanish, German without breaking Turkish', () => {
+  assert.equal(detectLanguage('Le Train Qui Passait Derrière Le Jardin', 'Élise Noiret'), 'fr');
+  assert.equal(detectLanguage('Corazón Sin Vida', 'Aitana'), 'es');
+  assert.equal(detectLanguage('Du Hast Mich Gefragt', 'Rammstein'), 'de');
+  assert.equal(detectLanguage('Gönlüm Seninle', 'Neşet Ertaş'), 'tr');
 });

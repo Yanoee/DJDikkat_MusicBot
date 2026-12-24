@@ -1,3 +1,4 @@
+import { PermissionFlagsBits } from 'discord.js';
 /************************************************************
  * DJ DIKKAT - Music Bot
  * InteractionCreate
@@ -12,6 +13,7 @@ import { canControlPlayback, ephemeral, say, userLocale } from '../commands/shar
 import { filterCooldown, setFilter } from '../music/player.ts';
 import { isFilter } from '../music/filters.ts';
 import { handleButton, handlePlaylistPick } from '../components/buttons.ts';
+import { handleRequestModal, openRequestModal } from '../music/request-channel.ts';
 import { homeVote, listenOnly } from '../music/home.ts';
 import { checkCooldown } from '../music/state.ts';
 import { setGuildSettings } from '../services/memory.ts';
@@ -21,9 +23,7 @@ import { PERM_KEYS, denial } from '../services/access.ts';
 import { getState } from '../music/state.ts';
 import { t } from '../i18n/index.ts';
 import { buildSetupCard } from '../ui/setup-card.ts';
-import { buildLaunchPost } from '../ui/launch-card.ts';
-import { buildDjNotice, djServers } from '../services/dj-mode.ts';
-import { buildUpdatePost } from '../services/update-post.ts';
+import { buildFestivePost } from '../services/festive-post.ts';
 import { isLocale } from '../i18n/index.ts';
 import { UserError, logError, errMsg } from '../lib/errors.ts';
 import { requestId, withRequestId } from '../lib/trace.ts';
@@ -33,6 +33,14 @@ export function handleInteraction(interaction: Interaction): Promise<void> {
 }
 
 async function route(interaction: Interaction): Promise<void> {
+  if (interaction.isModalSubmit() && interaction.customId.startsWith('reqch:modal:') && interaction.inCachedGuild()) {
+    await handleRequestModal(interaction).catch(err => logError(err, { guildId: interaction.guildId, during: 'request modal' }));
+    return;
+  }
+  if (interaction.isButton() && interaction.customId.startsWith('reqch:open:') && interaction.inCachedGuild()) {
+    await openRequestModal(interaction).catch(err => logError(err, { guildId: interaction.guildId, during: 'open request modal' }));
+    return;
+  }
   if (interaction.isAutocomplete()) {
     const command = commandsByName.get(interaction.commandName);
     await command?.autocomplete?.(interaction).catch(err => console.debug(`[SUGGEST] failed: ${errMsg(err)}`));
@@ -58,34 +66,36 @@ async function route(interaction: Interaction): Promise<void> {
     await say(interaction, 'home.listen_only').catch(() => {});
     return;
   }
-  if (interaction.isStringSelectMenu() && interaction.customId.startsWith('djmode:lang:')) {
-    // DJ notice language picker (DM): redraw it for the same servers.
+  if (interaction.isStringSelectMenu() && /^(djmode|launch|update):lang:/.test(interaction.customId)) {
+    await interaction.deferUpdate().catch(() => {});
+    return;
+  }
+  if (interaction.isStringSelectMenu() && interaction.customId.startsWith('festive:lang:')) {
+    const guildId = interaction.customId.slice('festive:lang:'.length);
     const locale = interaction.values[0];
-    // The message's link buttons, in order: they hold the one-time panel switch-on links.
-    const urls: string[] = [];
-    const walk = (node: unknown): void => {
-      if (Array.isArray(node)) return node.forEach(walk);
-      if (!node || typeof node !== 'object') return;
-      const o = node as { url?: unknown; components?: unknown };
-      if (typeof o.url === 'string') urls.push(o.url);
-      walk(o.components);
-    };
-    walk(interaction.message.components.map(c => c.toJSON()));
-    const servers = djServers(interaction.client, interaction.customId.slice('djmode:lang:'.length).split(','), urls);
-    if (servers.length && isLocale(locale)) await interaction.update(buildDjNotice(servers, locale)).catch(err => console.debug(`[CARD] redraw failed: ${errMsg(err)}`));
+    if (isLocale(locale)) await interaction.update(await buildFestivePost(guildId, locale)).catch(err => console.debug(`[CARD] redraw failed: ${errMsg(err)}`));
     else await interaction.deferUpdate().catch(() => {});
     return;
   }
-  if (interaction.isStringSelectMenu() && /^(setup|launch|update):lang:/.test(interaction.customId)) {
-    // Setup card / launch / update post language picker: redraw the card in place (works in DMs too).
-    const [kind, , guildId = ''] = interaction.customId.split(':');
+  if (interaction.isButton() && interaction.customId === 'festive:delete') {
+    const canDelete = !interaction.guild || interaction.memberPermissions?.has(PermissionFlagsBits.ManageGuild) || interaction.memberPermissions?.has(PermissionFlagsBits.Administrator) || interaction.memberPermissions?.has(PermissionFlagsBits.ManageMessages);
+    if (!canDelete) {
+      const isTr = interaction.locale.startsWith('tr');
+      await interaction.reply({ content: isTr ? 'Bu mesajı yalnızca sunucu yöneticileri kaldırabilir.' : 'Only server admins can remove this message.', flags: MessageFlags.Ephemeral }).catch(() => {});
+      return;
+    }
+    await interaction.deferUpdate().catch(() => {});
+    await interaction.message.delete().catch(() => {});
+    return;
+  }
+  if (interaction.isStringSelectMenu() && interaction.customId.startsWith('setup:lang:')) {
+    // Setup card language picker: redraw the card in place (works in DMs too).
+    const guildId = interaction.customId.slice('setup:lang:'.length);
     const guild = interaction.client.guilds.cache.get(guildId);
     const locale = interaction.values[0];
     if (guild && isLocale(locale)) {
       const removeFor = interaction.inGuild() ? undefined : interaction.user.id;
-      const card = kind === 'launch' ? await buildLaunchPost(guild, locale)
-        : kind === 'update' ? await buildUpdatePost(guild, locale) : buildSetupCard(guild, locale, removeFor);
-      await interaction.update(card).catch(err => console.debug(`[CARD] redraw failed: ${errMsg(err)}`));
+      await interaction.update(buildSetupCard(guild, locale, removeFor)).catch(err => console.debug(`[CARD] redraw failed: ${errMsg(err)}`));
     } else {
       await interaction.deferUpdate().catch(() => {});
     }

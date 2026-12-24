@@ -14,7 +14,7 @@ import {
 } from 'discord.js';
 import { FILTERS } from '../music/filters.ts';
 import type { Client, Message, SendableChannels } from 'discord.js';
-import { getInactivityRemaining, clearIdleUiTimer, isLive } from '../music/state.ts';
+import { getInactivityRemaining, clearIdleUiTimer, isLive, peekState } from '../music/state.ts';
 import type { GuildState } from '../music/state.ts';
 import { setUiMessage, getUiMessage, clearUiMessage, getGuildMemory } from '../services/memory.ts';
 import { guildLocaleVia } from '../services/locale.ts';
@@ -25,6 +25,11 @@ import { t } from '../i18n/index.ts';
 import { getAutoplay, getTransitions } from '../services/features.ts';
 import type { Locale } from '../i18n/index.ts';
 import { config } from '../config.ts';
+import { stageUrl } from '../lib/stage-token.ts';
+import { isTrackLikedCached, warmLikedCache } from '../services/playlists.ts';
+import { getSkipVoteSummary } from '../music/vote-skip.ts';
+import { getV8Settings } from '../services/v8-settings.ts';
+import { syncRequestChannelCard } from '../music/request-channel.ts';
 
 const controllers = new Map<string, Message>();               // guildId -> card message
 const controllerQueues = new Map<string, Promise<void>>();    // guildId -> pending card op
@@ -52,7 +57,7 @@ const COLORS = {
   paused:  0x5e5a54,
   default: 0x3b82c4
 };
-type Source = 'youtube' | 'spotify' | 'soundcloud' | 'default';
+type Source = 'youtube' | 'spotify' | 'soundcloud' | 'applemusic' | 'deezer' | 'radio' | 'default';
 
 /** H:MM:SS or M:SS */
 export function formatMs(ms: number): string {
@@ -65,13 +70,51 @@ export function formatMs(ms: number): string {
   return h > 0 ? `${h}:${String(m).padStart(2, '0')}:${ss}` : `${m}:${ss}`;
 }
 
-/** Fetch + delete one message by ID. Every failure is swallowed; true if deleted. */
-export async function deleteMessage(client: Client | null, channelId: string, messageId: string): Promise<boolean> {
+export interface DeleteGuardOptions {
+  guildId?: string | null;
+  /** Only true for explicit admin-triggered removal (e.g. changing/disabling Request Channel). */
+  force?: boolean;
+}
+
+/**
+ * Returns true if a message must NEVER be auto-deleted by stale/stop/restart cleanup:
+ * - Authored by someone other than this bot
+ * - Pinned by a server admin/moderator
+ * - The support server's permanent 24/7 Home card
+ * - The guild's permanent Song Request Channel card
+ */
+export function isProtectedCard(
+  botUserId: string | null | undefined,
+  msg: { id: string; channelId: string; pinned?: boolean; author?: { id?: string } },
+  guildId?: string | null
+): boolean {
+  if (botUserId && msg.author?.id && msg.author.id !== botUserId) return true;
+  if (msg.pinned) return true;
+  if (guildId) {
+    const homeCh = homeCard(guildId);
+    if (homeCh && msg.channelId === homeCh) return true;
+    const rc = getV8Settings(guildId).requestChannel;
+    if (rc.messageId && rc.messageId === msg.id) return true;
+  }
+  return false;
+}
+
+/** Fetch + delete one bot-authored message by ID, respecting all card protection guards. */
+export async function deleteMessage(
+  client: Client | null,
+  channelId: string,
+  messageId: string,
+  opts: DeleteGuardOptions = {}
+): Promise<boolean> {
   if (!client) return false;
   const channel = await client.channels.fetch(channelId).catch(() => null);
   if (!channel?.isTextBased()) return false;
   const msg = await channel.messages.fetch(messageId).catch(() => null);
-  return msg ? msg.delete().then(() => true, () => false) : false;
+  if (!msg) return false;
+  const gid = opts.guildId ?? ('guildId' in channel ? channel.guildId : null);
+  if (!opts.force && isProtectedCard(client.user?.id, msg, gid)) return false;
+  if (opts.force && client.user?.id && msg.author?.id && msg.author.id !== client.user.id) return false;
+  return msg.delete().then(() => true, () => false);
 }
 
 async function fetchSendable(client: Client, channelId: string): Promise<SendableChannels | null> {
@@ -85,21 +128,34 @@ export function truncateQueueTitle(title: string | undefined): string {
   return truncate((title || '?').trim(), QUEUE_TITLE_LIMIT);
 }
 
-function getSourceKey(uri: string | null | undefined): Source {
-  if (!uri) return 'default';
-  try {
-    const host = new URL(uri).hostname.toLowerCase();
-    if (host.includes('youtube') || host.includes('youtu.be')) return 'youtube';
-    if (host.includes('spotify')) return 'spotify';
-    if (host.includes('soundcloud')) return 'soundcloud';
-  } catch {}
+function getSourceKey(uri: string | null | undefined, sourceName?: string | null, isStream?: boolean): Source {
+  const sn = (sourceName ?? '').toLowerCase();
+  if (sn === 'applemusic') return 'applemusic';
+  if (sn === 'deezer') return 'deezer';
+  if (sn === 'soundcloud') return 'soundcloud';
+  if (sn === 'spotify') return 'spotify';
+  if (sn === 'youtube') return 'youtube';
+  if (uri) {
+    try {
+      const host = new URL(uri).hostname.toLowerCase();
+      if (host.includes('youtube') || host.includes('youtu.be')) return 'youtube';
+      if (host.includes('spotify')) return 'spotify';
+      if (host.includes('soundcloud')) return 'soundcloud';
+      if (host.includes('music.apple.com') || host.includes('apple.com')) return 'applemusic';
+      if (host.includes('deezer')) return 'deezer';
+    } catch {}
+  }
+  if (sn === 'http' || isStream) return 'radio';
   return 'default';
 }
 
-const SOURCE_LABELS: Partial<Record<Source, string>> = { youtube: 'YouTube', spotify: 'Spotify', soundcloud: 'SoundCloud' };
+const SOURCE_LABELS: Partial<Record<Source, string>> = {
+  youtube: 'YouTube', spotify: 'Spotify', soundcloud: 'SoundCloud',
+  applemusic: 'Apple Music', deezer: 'Deezer', radio: 'Live Radio'
+};
 
-function sourceLabel(uri: string | null | undefined, locale: Locale): string {
-  const label = SOURCE_LABELS[getSourceKey(uri)];
+function sourceLabel(uri: string | null | undefined, locale: Locale, sourceName?: string | null, isStream?: boolean): string {
+  const label = SOURCE_LABELS[getSourceKey(uri, sourceName, isStream)];
   if (label) return label;
   try { return new URL(uri ?? '').hostname.replace(/^www\./, ''); } catch { return t(locale, 'common.unknown'); }
 }
@@ -162,6 +218,11 @@ export function panelButton(guildId: string, locale: Locale) {
     .setURL(`${config.publicUrl}/dashboard/${guildId}`);
 }
 
+function stageButton(guildId: string, locale: Locale) {
+  return new ButtonBuilder().setStyle(ButtonStyle.Link).setLabel(t(locale, 'card.btn.stage')).setEmoji('🎤')
+    .setURL(stageUrl(guildId));
+}
+
 function idleCard(guildId: string, state: GuildState, locale: Locale): ContainerBuilder {
   const accent = getGuildMemory(guildId).settings.cardAccent;
   const card = new ContainerBuilder().setAccentColor(accent ? parseInt(accent.slice(1), 16) : COLORS.default).addTextDisplayComponents(text(`-# ${t(locale, 'card.brand')}`));
@@ -200,6 +261,7 @@ function statusChips(guildId: string, state: GuildState, locale: Locale): string
   return [
     transitions.enabled && transitions.crossfadeS > 0 ? t(locale, 'card.crossfade', { seconds: transitions.crossfadeS }) : null,
     state.filter ? t(locale, `fx.${state.filter}`) : null,
+    getV8Settings(guildId).fairQueue.enabled ? 'FAIR' : null,
     getAutoplay(guildId).enabled ? t(locale, 'card.chip.autoplay') : null,
     state.loopCurrent ? t(locale, 'card.chip.loop_song') : state.loopQueue ? t(locale, 'card.chip.loop_queue') : null
   ].filter((c): c is string => !!c).map(plain);
@@ -250,6 +312,7 @@ export async function buildPayload(guildId: string, state: GuildState, locale: L
 
   // Kept: the track can be stopped while the picture renders.
   const current = state.current;
+  await warmLikedCache(guildId);
   const { info, requesterId, requesterTag } = current;
   const { artist, trackTitle } = parseTrackMeta(info.title, info.uri);
   const member = state.client?.guilds.cache.get(guildId)?.members.cache.get(requesterId);
@@ -264,7 +327,7 @@ export async function buildPayload(guildId: string, state: GuildState, locale: L
     paused: state.paused,
     label: t(locale, state.paused ? 'card.img.paused' : 'card.img.playing'),
     liveLabel: t(locale, 'card.live'),
-    source: sourceLabel(info.uri, locale),
+    source: sourceLabel(info.uri, locale, info.sourceName, info.isStream),
     accent: getGuildMemory(guildId).settings.cardAccent,
     requester: from
       ? { name: t(locale, 'card.autoplay_from', { title: '{title}' }), title: from, avatarUrl: null, label: t(locale, 'card.requested_by') }
@@ -336,15 +399,18 @@ function buildButtons(guildId: string, state: GuildState, locale: Locale) {
     new ButtonBuilder().setCustomId(`music:${action}:${guildId}:${state.trackSeq}`).setEmoji(emoji).setStyle(style);
   const loop = button('loop', cardIcon('loop', state.loopCurrent ? '🔂' : '🔁'), state.loopCurrent || state.loopQueue ? ButtonStyle.Success : ButtonStyle.Secondary);
   if (state.loopCurrent) loop.setLabel('1');   // looping this one track, not the queue
+  const liked = isTrackLikedCached(guildId, state.current?.info.uri);
   return [row(
     button('toggle', state.paused ? cardIcon('play', '▶️') : cardIcon('pause', '⏸️'), state.paused ? ButtonStyle.Success : ButtonStyle.Primary),
-    button('skip', cardIcon('skip', '⏭️'), ButtonStyle.Secondary),
+    (() => { const b = button('skip', cardIcon('skip', '⏭️'), ButtonStyle.Secondary); const vs = getSkipVoteSummary(state.client?.guilds.cache.get(guildId), state); if (vs && vs.votes > 0) b.setLabel(`${vs.votes}/${vs.needed}`); return b; })(),
     button('stop', cardIcon('stop', '⏹️'), ButtonStyle.Danger),
     loop,
     button('queue', cardIcon('queue', '📜'), ButtonStyle.Secondary)
   ), effectMenu(guildId, state, locale), row(
+    button('like', '❤️', liked ? ButtonStyle.Success : ButtonStyle.Secondary).setLabel(t(locale, liked ? 'card.btn.liked' : 'card.btn.like')),
     button('autoplay', cardIcon('autoplay', '♾️'), getAutoplay(guildId).enabled ? ButtonStyle.Success : ButtonStyle.Secondary).setLabel(t(locale, 'card.btn.autoplay')),
     button('pladd', cardIcon('plus', '➕'), ButtonStyle.Secondary).setLabel(t(locale, 'card.btn.pladd')),
+    stageButton(guildId, locale),
     panelButton(guildId, locale)
   )];
 }
@@ -383,6 +449,8 @@ async function editCard(guildId: string, state: GuildState): Promise<void> {
   const channel = await fetchSendable(state.client, channelId);
   if (!channel) return;
 
+  const rcGuild = state.client.guilds.cache.get(guildId);
+  if (rcGuild) void syncRequestChannelCard(rcGuild);
   const locale = guildLocaleVia(state.client, guildId);
   const payload = await buildPayload(guildId, state, locale);
   syncCardRefresh(guildId, state);
@@ -416,6 +484,9 @@ export function repostController(guildId: string, state: GuildState): Promise<vo
 
     const current = await resolveControllerMessage(guildId, state.client);
     if (current) {
+      if (isProtectedCard(state.client.user?.id, current, guildId)) {
+        return editCard(guildId, state);
+      }
       await current.delete().catch(() => {});
       controllers.delete(guildId);
       clearUiMessage(guildId);
@@ -429,11 +500,17 @@ export function repostController(guildId: string, state: GuildState): Promise<vo
 export function removeController(guildId: string, client: Client | null): Promise<void> {
   return enqueueController(guildId, 'remove', async () => {
     if (homeCard(guildId)) return; // the home card stays while the bot is away; the next join edits it
+    // Guard: if a new /play already started while teardown was running, keep the live card intact!
+    if (peekState(guildId)?.player) return;
     const current = controllers.get(guildId) ?? await resolveControllerMessage(guildId, client);
     if (current) {
-      await current.delete().catch(() => {});
+      if (!isProtectedCard(client?.user?.id, current, guildId)) {
+        await current.delete().catch(() => {});
+      }
       controllers.delete(guildId);
     }
     clearUiMessage(guildId);
+    const guild = client?.guilds.cache.get(guildId);
+    if (guild) void syncRequestChannelCard(guild);
   });
 }

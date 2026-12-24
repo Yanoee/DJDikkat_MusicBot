@@ -14,7 +14,7 @@
 import * as db from '../services/db.ts';
 import { notifyOwner } from '../services/owner-notify.ts';
 
-export type FailReason = 'load_failed' | 'exception' | 'stuck' | 'play_error';
+export type FailReason = 'load_failed' | 'exception' | 'stuck' | 'play_error' | 'dropped';
 
 interface PlaybackEvent {
   at: number;
@@ -23,6 +23,7 @@ interface PlaybackEvent {
   reason: FailReason | null;
   guildId?: string;
   noise?: boolean;
+  replacesStart?: boolean;
 }
 
 export interface PlaybackCounts {
@@ -46,14 +47,15 @@ export interface PlaybackHealth {
   infraRatio10m?: number | null;
   failGuilds10m?: number;
   activeGuilds10m?: number;
+  byReason10m?: Record<string, number>;
 }
 
 const KEEP_MS = 2 * 60 * 60_000;
 const MAX_EVENTS = 50_000;                    // a runaway loop can't grow the buffer without end
 const ALARM_EVERY_MS = 60_000;
-const ALARM_MIN_FAILURES = 15;
+const ALARM_MIN_FAILURES = 6;
 const ALARM_MIN_RATIO = 0.5;
-const ALARM_GAP_MS = 30 * 60_000;
+const ALARM_GAP_MS = 15 * 60_000;
 const PRUNE_EVERY_MS = 6 * 60 * 60_000;
 const PRUNE_AFTER_DAYS = 30;
 
@@ -116,6 +118,10 @@ export function createPlaybackLog(keepMs = KEEP_MS, maxEvents = MAX_EVENTS) {
           out.starts++;
           src.starts++;
         } else {
+          if (e.replacesStart) {
+            if (out.starts > 0) out.starts--;
+            if (src.starts > 0) src.starts--;
+          }
           out.failures++;
           src.failures++;
           if (e.noise) {
@@ -136,19 +142,27 @@ export function createPlaybackLog(keepMs = KEEP_MS, maxEvents = MAX_EVENTS) {
       let starts10m = 0, failures10m = 0, infraFailures10m = 0, starts60m = 0, failures60m = 0;
       const failGuildSet = new Set<string>();
       const activeGuildSet = new Set<string>();
+      const byReason10m: Record<string, number> = {};
       for (const e of events) {
         const age = now - e.at;
         if (age > 60 * 60_000) continue;
-        if (e.ok) starts60m++; else failures60m++;
+        if (e.ok) {
+          starts60m++;
+        } else {
+          if (e.replacesStart && starts60m > 0) starts60m--;
+          failures60m++;
+        }
         if (age > 10 * 60_000) continue;
         if (e.guildId) activeGuildSet.add(e.guildId);
         if (e.ok) {
           starts10m++;
         } else {
+          if (e.replacesStart && starts10m > 0) starts10m--;
           failures10m++;
           if (!e.noise) {
             infraFailures10m++;
             if (e.guildId) failGuildSet.add(e.guildId);
+            if (e.reason) byReason10m[e.reason] = (byReason10m[e.reason] ?? 0) + 1;
           }
         }
       }
@@ -160,7 +174,8 @@ export function createPlaybackLog(keepMs = KEEP_MS, maxEvents = MAX_EVENTS) {
         infraFailures10m,
         infraRatio10m: infraTotal ? infraFailures10m / infraTotal : null,
         failGuilds10m: failGuildSet.size,
-        activeGuilds10m: activeGuildSet.size
+        activeGuilds10m: activeGuildSet.size,
+        byReason10m
       };
     },
     size: () => events.length
@@ -182,6 +197,7 @@ export function alarmDue(h: PlaybackHealth): boolean {
 const log = createPlaybackLog();
 let started = false;
 let lastAlarmAt = 0;
+let inAlarm = false;
 
 /** A song's audio really started (NodeLink's TrackStartEvent for the song we play). */
 export function recordStart(guildId: string, sourceName: string | undefined): void {
@@ -202,6 +218,24 @@ export function recordFailure(
   ).catch(() => {});
 }
 
+/**
+ * A normal-length song (>= 45 s) ended as "finished" in under 15 s without being
+ * skipped or stopped: silent/premature stream drop (broken NodeLink / YouTube cutoff).
+ */
+export function recordSilentDrop(
+  guildId: string, info: { title?: string; uri?: string; sourceName?: string }, listenedMs: number, lengthMs: number
+): void {
+  const at = Date.now();
+  const source = sourceKey(info.sourceName);
+  const detail = `Silent/premature drop: ended after ${Math.round(listenedMs / 1000)}s of ${Math.round(lengthMs / 1000)}s`;
+  log.add({ at, ok: false, source, reason: 'dropped', guildId, noise: false, replacesStart: true });
+  const cut = (v: string | undefined, max: number) => (v ? v.slice(0, max) : null);
+  db.query(
+    'INSERT INTO playback_failures (at, guild_id, source, reason, title, uri, detail) VALUES (?, ?, ?, ?, ?, ?, ?)',
+    [new Date(at), guildId.slice(0, 20), source, 'dropped', cut(info.title, 255), cut(info.uri, 512), detail]
+  ).catch(() => {});
+}
+
 /** Starts and failures since `sinceMs` (epoch ms; at most the last 2 h are kept). */
 export function playbackSince(sinceMs: number): PlaybackCounts {
   return log.since(Number.isFinite(sinceMs) ? sinceMs : 0);
@@ -218,15 +252,33 @@ function pruneTable(): void {
 
 function checkAlarm(): void {
   const h = log.health();
-  if (!alarmDue(h) || Date.now() - lastAlarmAt < ALARM_GAP_MS) return;
+  const due = alarmDue(h);
+  if (!due) {
+    if (inAlarm && h.starts10m >= 3 && (h.infraRatio10m ?? 0) < 0.25) {
+      inAlarm = false;
+      const msg = `✅ **PLAYBACK RECOVERED**\n`
+        + `Audio playback is healthy again (${h.starts10m} normal starts in the last 10 min, ${h.infraFailures10m ?? 0} failures).`;
+      void notifyOwner('playback-recovered', msg, 10 * 60_000).catch(() => 0);
+    }
+    return;
+  }
+  if (Date.now() - lastAlarmAt < ALARM_GAP_MS) return;
   lastAlarmAt = Date.now();
+  inAlarm = true;
   const fails = h.infraFailures10m ?? h.failures10m;
   const ratio = h.infraRatio10m ?? h.ratio10m ?? 0;
   const pct = Math.round(ratio * 100);
-  const guilds = h.failGuilds10m ? ` across ${h.failGuilds10m} servers` : '';
-  const text = `⚠️ Playback is failing: ${fails} failed songs in the last 10 minutes (${pct}% of tries${guilds}), `
-    + `${h.starts10m} started. NodeLink may be broken; check /admin -> Updates and the NodeLink log.`;
-  void notifyOwner('playback-failures', text).catch(() => 0);
+  const guilds = h.failGuilds10m ? `${h.failGuilds10m} server(s)` : '1+ server';
+  const reasons = Object.entries(h.byReason10m ?? {})
+    .sort((a, b) => b[1] - a[1])
+    .map(([k, v]) => `${k}: ${v}`)
+    .join(', ');
+  const text = `🚨 **URGENT: MUSIC PLAYBACK OUTAGE DETECTED**\n`
+    + `• **Failures (10m):** ${fails} failed vs ${h.starts10m} healthy (**${pct}% failing**) across ${guilds}\n`
+    + (reasons ? `• **Breakdown:** ${reasons}\n` : '')
+    + `• **Auto-status:** The status monitor will mark Music Playback as down on /status and #status if this persists.\n`
+    + `• **Action:** Open **/admin -> Updates** to roll back NodeLink or check **Logs**.`;
+  void notifyOwner('playback-failures', text, 15 * 60_000).catch(() => 0);
 }
 
 /** Once, after the DB is loaded: the table prune (now and every 6 h) and the owner alarm check (every minute). */

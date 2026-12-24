@@ -31,6 +31,7 @@ import { sourceFromUrl } from './song-key.ts';
 import { getFeatures, getTransitions } from './features.ts';
 import { getWelcome } from './greeting.ts';
 import { guildLocale } from './locale.ts';
+import { totalPlays } from './stats.ts';
 import { getActiveGuildIds, peekState } from '../music/state.ts';
 import { errMsg } from '../lib/errors.ts';
 
@@ -865,7 +866,7 @@ function listening(client: Client): { playing: number; listeners: number } {
   let listeners = 0;
   for (const id of getActiveGuildIds()) {
     const state = peekState(id);
-    if (!state?.current || state.paused || !state.voiceChannelId) continue;
+    if (!state?.current || !state.voiceChannelId) continue;
     playing++;
     const channel = client.guilds.cache.get(id)?.channels.cache.get(state.voiceChannelId);
     if (channel?.isVoiceBased()) listeners += channel.members.filter(m => !m.user.bot).size;
@@ -911,7 +912,12 @@ let building = false;
 export function publicStats(client: Client): PublicStats | null {
   if (!snapshot) return null;
   const live = liveView(client);
-  return { ...snapshot, live, records: { ...snapshot.records, peakListeners: { ...live.peakEver } } };
+  // Keep /stats All-Time Songs Played 100% aligned with the sidebar counter (stat_counters total)
+  const allPlays = Math.max(snapshot.ranges.all.plays, totalPlays());
+  const ranges = allPlays === snapshot.ranges.all.plays
+    ? snapshot.ranges
+    : { ...snapshot.ranges, all: { ...snapshot.ranges.all, plays: allPlays } };
+  return { ...snapshot, live, ranges, records: { ...snapshot.records, peakListeners: { ...live.peakEver } } };
 }
 
 /** Starts the 5-minute builds (first one 20 s from now) and the 1-minute listener sampling. Once per process. */

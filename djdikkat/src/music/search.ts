@@ -164,9 +164,9 @@ export function normalizeLink(input: string): string | null {
 export type PlaylistLink = { url: string; mix: boolean } | { error: 'import_private' | 'import_failed' };
 
 // Short links that only redirect to the real playlist page.
-const SHORT_HOSTS = new Set(['spotify.link', 'spotify.app.link', 'on.soundcloud.com', 'soundcloud.app.goo.gl']);
+const SHORT_HOSTS = new Set(['spotify.link', 'spotify.app.link', 'on.soundcloud.com', 'soundcloud.app.goo.gl', 'deezer.page.link', 'link.deezer.com']);
 // Where those may lead: the playlist pages themselves.
-const SHORT_TARGETS = new Set(['open.spotify.com', 'play.spotify.com', 'soundcloud.com', 'www.soundcloud.com', 'm.soundcloud.com']);
+const SHORT_TARGETS = new Set(['open.spotify.com', 'play.spotify.com', 'soundcloud.com', 'www.soundcloud.com', 'm.soundcloud.com', 'www.deezer.com', 'deezer.com', 'music.apple.com']);
 // YouTube's own lists that only their owner can see: Liked videos, Watch later, Liked music.
 const PRIVATE_LISTS = new Set(['LL', 'WL', 'LM']);
 
@@ -232,8 +232,9 @@ function variantWords(text: string): Set<string> {
 const WANTS_STREAM = ['radio', 'radyo', 'stream', '24'];
 const WANTS_LONG = ['mix', 'album', 'full', 'hour', 'hours', 'saat', 'playlist', 'set', 'compilation'];
 
-// Best match covers this much of the query (by word weight) → trust it.
+// Best match covers this much of the query (by word weight) and isn't heavily penalized -> trust it.
 const CONFIDENT = 0.7;
+const CONFIDENT_SCORE = 12;
 // Below this nothing is really a match; worth asking SoundCloud too.
 const WEAK = 0.34;
 
@@ -448,7 +449,7 @@ function merge(...lists: Candidate[][]): Candidate[] {
 async function searchText(resolve: Resolver, query: string, expectedMs?: number): Promise<Scored | null> {
   let pool = await candidates(resolve, 'ytmsearch', query, 'ytm');
   let best = rankCandidates(query, pool, expectedMs)[0];
-  if (!best || best.coverage < CONFIDENT) {
+  if (!best || best.coverage < CONFIDENT || best.score < CONFIDENT_SCORE) {
     pool = merge(pool, await candidates(resolve, 'ytsearch', query, 'yt'));
     best = rankCandidates(query, pool, expectedMs)[0];
   }
@@ -540,7 +541,17 @@ async function loadLink(resolve: Resolver, url: string): Promise<Track[]> {
 
 /** Resolves a /play query to tracks. `room` = how many the queue can still take. */
 export async function search(resolve: Resolver, query: string, room: number, guildId: string): Promise<SearchResult> {
-  const link = normalizeLink(query);
+  let link = normalizeLink(query);
+  if (link) {
+    try {
+      const u = new URL(link);
+      if (SHORT_HOSTS.has(u.hostname.toLowerCase())) {
+        if (u.protocol === 'http:') u.protocol = 'https:';
+        const target = await followShortLink(u, SHORT_HOSTS, SHORT_TARGETS);
+        if (target) link = normalizeLink(target.href) ?? target.href;
+      }
+    } catch {}
+  }
   if (link && isSpotifyUrl(link)) return { tracks: await searchSpotify(resolve, link, room, guildId), liveWarning: false };
   if (link) return { tracks: await loadLink(resolve, link), liveWarning: false };
 

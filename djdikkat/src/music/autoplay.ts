@@ -30,6 +30,7 @@ import type { AutoplayStyle } from '../services/features.ts';
 import { HISTORY_MAX, getHistoryPage } from '../services/memory.ts';
 import * as db from '../services/db.ts';
 import { getConfig } from '../services/config-store.ts';
+import { fetchYouTubeRelated } from './yt-related.ts';
 
 export const AUTOPLAY_BATCH = 3;
 
@@ -53,10 +54,13 @@ const STOPWORDS = new Set([
 // (and never put in the avoid set: skipping one OST mustn't ban every OST).
 const GENRE_WORDS = new Set(['ost', 'soundtrack', 'soundtracks', 'theme', 'score', 'bgm', 'opening', 'ending', 'anime', 'instrumental', 'orchestral', 'game']);
 
-// Versions people rarely want unless the seed already is one.
+// Versions people rarely want unless the seed already is one (synced with search.ts).
 const VARIANTS: [kind: string, re: RegExp][] = [
-  ['cover', /\bcover\b/], ['karaoke', /\bkaraoke\b/], ['8d', /\b8d\b/], ['slowed', /\bslowed\b/],
-  ['nightcore', /\bnightcore\b/], ['sped', /\bsped\s*up\b/], ['reverb', /\breverb\b/],
+  ['cover', /\bcover\b/], ['karaoke', /\bkaraoke\b/], ['8d', /\b8d\b/],
+  ['slowed', /\b(slowed|yavaslatilmis)\b/], ['nightcore', /\bnightcore\b/],
+  ['sped', /\b(sped\s*up|speed\s*(?:ed\s*)?up|hizlandirilmis)\b/], ['reverb', /\breverb\b/],
+  ['remix', /\b(remix|rmx)\b/], ['live', /\b(live|canli|concert|konser)\b/],
+  ['mashup', /\bmashup\b/], ['boosted', /\bboosted\b/], ['tiktok', /\btiktok\b/],
   ['hours', /\b(\d+|one|two|ten)\s*(hours?|hrs?|saat)\b/], ['loop', /\bloop(ed)?\b/]
 ];
 
@@ -186,12 +190,16 @@ export interface SeedEntry { track: QueueTrack; at: number }
 export interface Seed { track: Track; weight: number }
 
 const SESSION_MS = 30 * 60_000;
-const SEED_WEIGHTS = [1, 0.6, 0.35];
+const MIN_SEED_MS = 45_000; // ignore short meme/comedy clips as seeds when real songs exist
+const SEED_WEIGHTS = [1, 0.72, 0.5];
+
+const isMusicLength = (e: SeedEntry) => !e.track.info.isStream && (!e.track.info.length || e.track.info.length >= MIN_SEED_MS);
 
 /**
  * Pure. Newest people-requested songs of this listening session: max 3 from
- * the last 30 min, newest first (weights 1, 0.6, 0.35); none in 30 min → just
- * the newest one; none → []. The same song requested twice counts once.
+ * the last 30 min, newest first (weights 1, 0.72, 0.5); none in 30 min -> just
+ * the newest one; none -> []. Short clips (<45s) and live streams are skipped
+ * whenever normal-length songs exist so meme clips cannot hijack autoplay.
  */
 export function pickSeeds(requested: SeedEntry[], now: number): Seed[] {
   const newest = [...requested].sort((a, b) => b.at - a.at);
@@ -200,8 +208,10 @@ export function pickSeeds(requested: SeedEntry[], now: number): Seed[] {
     const key = songKey(e.track.info.title, e.track.info.author);
     return !seen.has(key) && !!seen.add(key);
   });
-  const recent = distinct.filter(e => now - e.at <= SESSION_MS).slice(0, SEED_WEIGHTS.length);
-  const chosen = recent.length ? recent : distinct.slice(0, 1);
+  const musical = distinct.filter(isMusicLength);
+  const source = musical.length ? musical : distinct;
+  const recent = source.filter(e => now - e.at <= SESSION_MS).slice(0, SEED_WEIGHTS.length);
+  const chosen = recent.length ? recent : source.slice(0, 1);
   return chosen.map((e, i) => ({ track: e.track, weight: SEED_WEIGHTS[i]! }));
 }
 
@@ -234,11 +244,27 @@ export interface Hit { seed: number; list: string; rank: number; primary: boolea
 export interface Scored { score: number; seed: number; related: boolean }
 
 // Weights inside a seed's relevance (0..1).
-const BASE = 0.25;        // being recommended for the seed at all
+const BASE = 0.22;        // being recommended for the seed at all
 const W_ARTIST = 0.3;     // same artist/channel (half for the artist named in the title)
 const W_WORDS = 0.3;      // shared distinctive title words, by word length
 const W_GENRE = 0.05;     // both are OST/theme/... music
 const W_RANK = 0.2;       // near the top of the list (secondary lists count 0.75)
+const WATCH_BASE = 0.42;  // YouTube Watch-Next (collaborative video-to-video graph)
+const W_WATCH_RANK = 0.24;// top Watch-Next picks carry strong creator/topic relevance
+
+/**
+ * Pure (exported for tests). True when ytrec returned generic trending fallback
+ * songs (zero channel/artist or distinctive title word overlap with the seed).
+ */
+export function isPoisonedYtRec(tracks: readonly Track[], seed: Track): boolean {
+  if (!tracks.length) return false;
+  const seedWords = titleWords(seed.info.title, seed.info.author);
+  for (const t of tracks) {
+    if (artistMatch(t, seed) > 0) return false;
+    if (seedWords.size && shared(titleWords(t.info.title, t.info.author), seedWords).length > 0) return false;
+  }
+  return true;
+}
 // Outside the seed weight.
 const W_DURATION = 0.1;   // as long as the seeds typically are
 const W_LISTS = 0.12;     // per extra list it appears in, max 2 extra
@@ -281,6 +307,7 @@ export function scoreCandidate(track: Track, hits: Hit[], seeds: Seed[], avoid?:
   const words = titleWords(title, author);
   const genre = hasGenre(title);
 
+  const isWatch = hits.every(h => h.list === 'ytwatch');
   let best = -Infinity;
   let bestSeed = hits[0]!.seed;
   let related = false;
@@ -289,10 +316,13 @@ export function scoreCandidate(track: Track, hits: Hit[], seeds: Seed[], avoid?:
     if (!seed) continue;
     const artist = artistMatch(track, seed.track);
     const common = shared(words, titleWords(seed.track.info.title, seed.track.info.author));
-    if (artist > 0 || common.length) related = true;
-    const rel = BASE + W_ARTIST * artist + W_WORDS * Math.min(1, wordWeight(common) / 10)
+    const watchHit = hit.list === 'ytwatch';
+    if (artist > 0 || common.length || (watchHit && hit.rank < 12)) related = true;
+    const base = watchHit ? WATCH_BASE : BASE;
+    const rankW = watchHit ? W_WATCH_RANK : W_RANK;
+    const rel = base + W_ARTIST * artist + W_WORDS * Math.min(1, wordWeight(common) / 10)
       + (genre && hasGenre(seed.track.info.title) ? W_GENRE : 0)
-      + W_RANK * (hit.primary ? 1 : 0.75) / (1 + hit.rank / 8);
+      + rankW * (hit.primary ? 1 : 0.75) / (1 + hit.rank / 8);
     if (seed.weight * rel > best) { best = seed.weight * rel; bestSeed = hit.seed; }
   }
   if (best === -Infinity) return { score: -1, seed: bestSeed, related: false };
@@ -312,8 +342,9 @@ export function scoreCandidate(track: Track, hits: Hit[], seeds: Seed[], avoid?:
     score -= Math.min(0.3, 0.15 * [...words].filter(w => avoid.words.has(w)).length);
   }
   const seedLong = seeds.some(s => s.track.info.length > 10 * 60_000);
-  if (length > 15 * 60_000 && !seedLong) score -= 0.5;
-  if (length > 0 && length < 40_000 && !seeds.some(s => s.track.info.length && s.track.info.length < 60_000)) score -= 0.3;
+  if (!isWatch && length > 15 * 60_000 && !seedLong) score -= 0.5;
+  const minClipMs = isWatch ? 45_000 : 40_000;
+  if (length > 0 && length < minClipMs && !seeds.every(s => s.track.info.length && s.track.info.length < 60_000)) score -= 0.3;
   const seedVariants = new Set(seeds.flatMap(s => [...variantsOf(s.track.info.title)]));
   if ([...variantsOf(title)].some(v => !seedVariants.has(v))) score -= 0.5;
   return { score, seed: bestSeed, related };
@@ -378,7 +409,8 @@ export function chooseWithLanguage<T extends Choice>(scored: T[], count: number,
 
 // Style nudges on top of scoreCandidate; 'mix' adds nothing (the picker as it always was).
 const W_FAMILIAR = 0.2;        // familiar: a seed's artist (half for the artist named in the title)
-const W_FAMILIAR_OTHER = 0.1;  // familiar: anyone else
+const W_FAMILIAR_OTHER = 0.22; // familiar: anyone else (keeps random single-list picks below PASS_SCORE)
+const W_FAMILIAR_WATCH_OTHER = 0.08; // familiar on ytwatch: keep related creators (Any Austin, fern, Veritasium) above PASS_SCORE
 const W_DISCOVER_SEED = 0.35;  // discover: a seed's artist (more than the same-artist bonus it got)
 const W_DISCOVER_KNOWN = 0.2;  // discover: an artist that played lately
 const W_DISCOVER_NEW = 0.1;    // discover: an artist not heard this session
@@ -414,10 +446,10 @@ export function knownArtists(seeds: Seed[], keys: Iterable<string> = []): Set<st
  * others a little down. discover: the seeds' artists well down, artists that
  * played lately (`known`) down, new ones up. mix: 0.
  */
-export function styleBonus(track: Track, seeds: Seed[], style: AutoplayStyle | undefined, known: Set<string>): number {
+export function styleBonus(track: Track, seeds: Seed[], style: AutoplayStyle | undefined, known: Set<string>, watchOnly = false): number {
   if (style !== 'familiar' && style !== 'discover') return 0;
   const best = Math.max(0, ...seeds.map(s => artistMatch(track, s.track)));
-  if (style === 'familiar') return best >= 1 ? W_FAMILIAR : best > 0 ? W_FAMILIAR / 2 : -W_FAMILIAR_OTHER;
+  if (style === 'familiar') return best >= 1 ? W_FAMILIAR : best > 0 ? W_FAMILIAR / 2 : -(watchOnly ? W_FAMILIAR_WATCH_OTHER : W_FAMILIAR_OTHER);
   if (best >= 1) return -W_DISCOVER_SEED;
   if (best > 0 || artistKeys(track.info.author).some(a => known.has(a))) return -W_DISCOVER_KNOWN;
   return W_DISCOVER_NEW;
@@ -474,6 +506,64 @@ const LATIN: { code: string; letters: [RegExp, number, number][]; words: Set<str
       'down', 'up', 'light', 'lights', 'tonight', 'dream', 'dreams', 'home', 'away', 'together', 'again', 'stay', 'give',
       'take', 'make', 'say', 'like', 'just', 'every', 'nothing', 'somebody', 'someone', 'little', 'good', 'bad', 'fire',
       'rain', 'sky', 'summer', 'kiss', 'hold', 'alone', 'crazy', 'lonely', 'tears', 'goodbye', 'everybody', 'tell'
+    ])
+  },
+  {
+    code: 'fr',
+    letters: [[/[éèêëàâùûôïîœæ]/gi, 1, 3]],
+    words: new Set([
+      'les', 'des', 'une', 'dans', 'pour', 'avec', 'sans', 'mais', 'tout', 'tous', 'rien', 'jamais', 'toujours',
+      'coeur', 'amour', 'nuit', 'jour', 'monde', 'vie', 'temps', 'moi', 'toi', 'nous', 'vous', 'elle', 'qui',
+      'que', 'pas', 'plus', 'comme', 'bien', 'mal', 'triste', 'seul', 'seule', 'soleil', 'pluie', 'jardin',
+      'chaque', 'derriere', 'devant', 'etre', 'faire', 'voir', 'savoir', 'vouloir', 'chanson', 'ete'
+    ])
+  },
+  {
+    code: 'es',
+    letters: [[/[ñ¿¡]/gi, 2, 4], [/[áéíóú]/gi, 0.75, 2]],
+    words: new Set([
+      'los', 'las', 'una', 'unos', 'unas', 'por', 'para', 'con', 'sin', 'pero', 'como', 'todo', 'todos', 'nada',
+      'nunca', 'siempre', 'amor', 'corazon', 'noche', 'dia', 'mundo', 'vida', 'tiempo', 'alma', 'ojos', 'cielo',
+      'contigo', 'conmigo', 'quiero', 'quiere', 'siento', 'puedo', 'solo', 'sola', 'cuando', 'donde', 'quien',
+      'porque', 'hasta', 'desde', 'entre', 'sobre', 'mejor', 'llorar', 'bailar', 'cantar', 'sueno', 'beso'
+    ])
+  },
+  {
+    code: 'de',
+    letters: [[/[ß]/gi, 2.5, 4], [/[ä]/gi, 1.5, 3]],
+    words: new Set([
+      'der', 'die', 'das', 'und', 'nicht', 'ich', 'du', 'hast', 'ist', 'bin', 'bist', 'sind', 'mit', 'von', 'ein', 'eine', 'fur', 'dich', 'mich', 'mein', 'meine', 'dein', 'deine', 'wir', 'ihr',
+      'uns', 'euch', 'auch', 'noch', 'schon', 'immer', 'wieder', 'alles', 'nichts', 'liebe', 'herz', 'nacht',
+      'welt', 'leben', 'zeit', 'traum', 'allein', 'hier', 'dort', 'uber', 'unter', 'durch', 'ohne', 'gegen',
+      'wenn', 'weil', 'aber', 'oder', 'kann', 'will', 'muss', 'gehen', 'sehen', 'bleiben', 'fliegen', 'schwarz'
+    ])
+  },
+  {
+    code: 'pt',
+    letters: [[/[ãõ]/gi, 2, 4], [/[áéíóúâêô]/gi, 0.75, 2]],
+    words: new Set([
+      'nao', 'voce', 'para', 'com', 'sem', 'mais', 'tudo', 'nada', 'sempre', 'nunca', 'coracao', 'noite', 'vida',
+      'tempo', 'saudade', 'meu', 'minha', 'seu', 'sua', 'nos', 'eles', 'elas', 'quando', 'onde', 'quem', 'porque',
+      'quero', 'posso', 'sinto', 'agora', 'aqui', 'hoje', 'amanha', 'ontem', 'beijo', 'chorar', 'dancar', 'sonho'
+    ])
+  },
+  {
+    code: 'it',
+    letters: [[/[àèéìòù]/gi, 0.9, 2.5]],
+    words: new Set([
+      'che', 'non', 'per', 'con', 'senza', 'tutto', 'tutti', 'niente', 'sempre', 'mai', 'amore', 'cuore', 'notte',
+      'giorno', 'mondo', 'vita', 'tempo', 'occhi', 'cielo', 'mare', 'sole', 'pioggia', 'mio', 'mia', 'tuo', 'tua',
+      'noi', 'voi', 'loro', 'quando', 'dove', 'perche', 'voglio', 'posso', 'sento', 'solo', 'sola', 'insieme'
+    ])
+  },
+  {
+    code: 'id',
+    letters: [],
+    words: new Set([
+      'aku', 'kamu', 'kita', 'kami', 'mereka', 'yang', 'dan', 'tidak', 'bukan', 'untuk', 'dengan', 'tanpa', 'dari',
+      'dalam', 'cinta', 'hati', 'malam', 'hari', 'dunia', 'hidup', 'waktu', 'rindu', 'sakit', 'sedih', 'bahagia',
+      'pergi', 'pulang', 'hilang', 'kembali', 'selalu', 'pernah', 'jangan', 'bisa', 'mau', 'ingin', 'tentang',
+      'semua', 'sendiri', 'bersama', 'kenangan', 'terakhir', 'pelukan', 'sayang', 'kasih', 'mantan', 'janji'
     ])
   }
 ];
@@ -553,6 +643,8 @@ export interface PickOptions {
   sameLanguage?: boolean;
   /** Keys of songs this server played in the last hours (recentKeys): treated as played, given up only if nothing else is left. */
   recent?: Set<string>;
+  /** Optional override for YouTube Watch-Next related videos (used in tests). */
+  relatedFetcher?: (videoId: string, timeoutMs: number) => Promise<Track[] | null>;
 }
 export interface AutoplayPick { track: Track; seed: Track; score: number }
 
@@ -618,8 +710,50 @@ export async function pickSimilar(resolve: Resolver, seeds: Seed[], played: Set<
     return result(await load(name === 'ytrec' ? `ytrec:${id}` : `https://www.youtube.com/watch?v=${id}&list=RD${id}`));
   };
 
+  const fetchRelated = opts.relatedFetcher ?? fetchYouTubeRelated;
+  const earlyWatch = new Map<number, Promise<Track[] | null>>();
+  for (let i = 0; i < seeds.length; i++) {
+    const s = seeds[i]!.track;
+    const vid = videoId(s);
+    // Long plain-YouTube videos (video essays, documentaries, podcasts) fetch Watch-Next in parallel right away.
+    if (vid && s.info.sourceName === 'youtube' && s.info.length >= 10 * 60_000) {
+      earlyWatch.set(i, fetchRelated(vid, Math.min(CALL_MS, Math.max(500, deadline - Date.now()))).catch(() => null));
+    }
+  }
+
   const results = await Promise.all(seeds.flatMap((s, i) =>
     sourcePlan(s.track, i === 0).map(p => ask(s.track, i, p.name, p.primary).catch(() => ({ name: p.name, seed: i, primary: p.primary, tracks: [], note: 'error' })))));
+
+  // Non-music YouTube video detection: when a plain YouTube video gets no YouTube Mix
+  // and no Spotify match, YouTube Music's ytrec falls back to unrelated trending songs.
+  // Drop poisoned ytrec results and pull YouTube's real Watch-Next related videos instead.
+  const watchAdditions: Promise<SourceResult | null>[] = [];
+  for (let i = 0; i < seeds.length; i++) {
+    const seed = seeds[i]!.track;
+    const vid = videoId(seed);
+    if (!vid || seed.info.sourceName !== 'youtube') continue;
+    const seedRes = results.filter(r => r.seed === i);
+    const hasMix = seedRes.some(r => r.name === 'ytmix' && r.tracks.length > 0);
+    const hasSp = seedRes.some(r => r.name === 'sprec' && r.tracks.length > 0);
+    const nonMusic = !hasMix && !hasSp;
+    if (!nonMusic && !earlyWatch.has(i)) continue;
+    const promise = earlyWatch.get(i) ?? fetchRelated(vid, Math.min(CALL_MS, Math.max(500, deadline - Date.now()))).catch(() => null);
+    watchAdditions.push(promise.then(tracks => {
+      const watchTracks = tracks ?? [];
+      if (nonMusic && watchTracks.length > 0) {
+        for (const r of seedRes) {
+          if (r.name === 'ytrec' && r.tracks.length > 0 && isPoisonedYtRec(r.tracks, seed)) {
+            r.tracks = [];
+            r.note = 'poisoned';
+          }
+        }
+      }
+      return { name: 'ytwatch', seed: i, primary: nonMusic, tracks: watchTracks, note: tracks ? '' : 'timeout' };
+    }));
+  }
+  if (watchAdditions.length) {
+    for (const r of await Promise.all(watchAdditions)) if (r) results.push(r);
+  }
 
   // Pool: one entry per song (same video, or same title + artist from another service).
   const seedKeys = new Set(seeds.flatMap(s => playedKeys(s.track.info.title, s.track.info.author, s.track.info.uri)));
@@ -655,11 +789,11 @@ export async function pickSimilar(resolve: Resolver, seeds: Seed[], played: Set<
   const known = style === 'discover' ? knownArtists(seeds, [...played, ...(recent ?? [])]) : new Set<string>();
   const lang = opts.sameLanguage ? seedLanguage(seeds) : null;
   const scoreAll = (pool: ReturnType<typeof buildPool>): Choice[] => [...pool.values()]
-    .map(c => ({ track: c.track, ...scoreCandidate(c.track, c.hits, seeds, avoid) }))
+    .map(c => ({ track: c.track, watchOnly: c.hits.every(h => h.list === 'ytwatch'), ...scoreCandidate(c.track, c.hits, seeds, avoid) }))
     .filter(c => c.score > -1)
-    .map(c => {
+    .map(({ watchOnly, ...c }) => {
       const fit = lang ? languageFit(c.track, lang) : undefined;
-      return { ...c, lang: fit, score: c.score + styleBonus(c.track, seeds, style, known) + (fit === 'match' ? W_LANG : 0) };
+      return { ...c, lang: fit, score: c.score + styleBonus(c.track, seeds, style, known, watchOnly) + (fit === 'match' ? W_LANG : 0) };
     })
     .sort((a, b) => b.score - a.score);
   let scored = scoreAll(buildPool(recent));
@@ -671,12 +805,35 @@ export async function pickSimilar(resolve: Resolver, seeds: Seed[], played: Set<
     ({ chosen, mode } = chooseWithLanguage(scored, count, styleCaps(style), !!lang));
     if (chosen.length) mode += '+repeat';
   }
-  const picks = chosen.map(c => ({ track: c.track, seed: seeds[c.seed]!.track, score: Number(c.score.toFixed(3)) }));
+  // Lazy-resolve any chosen ytwatch stub tracks (encoded === '') through NodeLink.
+  const resolveStub = async (c: Choice): Promise<Choice | null> => {
+    if (c.track.encoded) return c;
+    const uri = c.track.info.uri;
+    if (!uri) return null;
+    const res = await Promise.race([
+      resolve(uri).then(tracksOf, () => []),
+      new Promise<null>(done => setTimeout(() => done(null), CALL_MS))
+    ]);
+    const live = res?.[0];
+    return live?.encoded ? { ...c, track: live } : null;
+  };
+  const resolvedChosen = (await Promise.all(chosen.map(resolveStub))).filter((c): c is Choice => c !== null);
+  if (resolvedChosen.length < chosen.length) {
+    const tried = new Set(chosen.map(c => c.track.info.identifier));
+    for (const alt of scored) {
+      if (resolvedChosen.length >= count) break;
+      if (tried.has(alt.track.info.identifier) || alt.score < LOW_SCORE) continue;
+      tried.add(alt.track.info.identifier);
+      const ok = await resolveStub(alt);
+      if (ok) resolvedChosen.push(ok);
+    }
+  }
+  const picks = resolvedChosen.map(c => ({ track: c.track, seed: seeds[c.seed]!.track, score: Number(c.score.toFixed(3)) }));
 
   const short = (text: string) => (text.length > 40 ? `${text.slice(0, 39)}…` : text);
   const settings = [style && style !== 'mix' ? style : '', opts.maxLengthMs ? `max ${maxLength ? `${Math.round(maxLength / 60_000)}m` : 'off (long seed)'}` : '',
     recent?.size ? `recent ${recent.size}` : '', opts.sameLanguage ? `lang ${lang ?? '?'}` : ''].filter(Boolean).join(' ');
-  console.debug(`[AUTOPLAY] seeds: ${seeds.map(s => `"${short(s.track.info.title)}"×${s.weight}`).join(' ')}`
+  console.log(`[AUTOPLAY] seeds: ${seeds.map(s => `"${short(s.track.info.title)}"×${s.weight}`).join(' ')}`
     + ` | sources: ${results.map(r => `${r.seed}:${r.name}=${r.tracks.length}${r.note ? `(${r.note})` : ''}`).join(' ')}`
     + `${settings ? ` | ${settings}` : ''} | pool ${scored.length} | ${mode} | picks: ${picks.map(p => `"${short(p.track.info.title)}" by ${short(p.track.info.author)} ${p.score.toFixed(2)}`).join(', ') || 'none'}`);
   return picks;
@@ -740,6 +897,11 @@ const RECENT_CACHE_MS = 60_000;
 const RECENT_DB_MAX = 2000;
 const RECENT_ARTISTS_MAX = 500;
 const recentCache = new Map<string, { hours: number; at: number; keys: Set<string> }>();
+
+/** Drop a server's cached no-repeat keys when a new track starts playing. */
+export function invalidateRecentCache(guildId: string): void {
+  recentCache.delete(guildId);
+}
 
 /**
  * Pure. Start of the no-repeat window: `hours` back from `now`, but never

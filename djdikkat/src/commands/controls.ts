@@ -5,7 +5,8 @@
  * in the bot's voice channel.
  * Author: Yanoee
  ************************************************************/
-import { MessageFlags } from 'discord.js';
+import { MessageFlags, PermissionFlagsBits } from 'discord.js';
+import { castSkipVote } from '../music/vote-skip.ts';
 import { togglePause, stopTrack, stopPlayback, disconnectGuild } from '../music/player.ts';
 import { upsertController } from '../ui/player-card.ts';
 import { buildQueueMessage } from '../ui/queue-card.ts';
@@ -24,12 +25,28 @@ export const pause: Command = {
 };
 
 export const skip: Command = {
-  data: slash('skip', 'cmd.skip'),
+  data: slash('skip', 'cmd.skip').addBooleanOption(o => o
+    .setName('force')
+    .setDescription('Force skip immediately (admins/DJ only)')
+    .setRequired(false)),
   async execute(interaction) {
     const state = await playbackState(interaction);
     if (!state) return;
     if (!state.current) return say(interaction, 'common.nothing_playing');
-    await stopTrack(interaction.guildId); // the 'stopped' end event advances + reposts the card
+    const force = interaction.options.getBoolean('force') === true
+      && (interaction.memberPermissions.has(PermissionFlagsBits.ManageGuild) || interaction.memberPermissions.has(PermissionFlagsBits.Administrator));
+    if (!force && interaction.guild) {
+      const vote = castSkipVote(interaction.guild, state, interaction.user.id);
+      if (vote.status === 'voted' || vote.status === 'already') {
+        void upsertController(interaction.guildId, state);
+        return say(interaction, vote.status === 'already' ? 'voteskip.already' : 'voteskip.voted', { votes: vote.votes, needed: vote.needed });
+      }
+      if (vote.status === 'passed') {
+        await stopTrack(interaction.guildId);
+        return say(interaction, 'voteskip.passed', { votes: vote.votes, needed: vote.needed });
+      }
+    }
+    await stopTrack(interaction.guildId);
     return say(interaction, 'skip.done');
   }
 };

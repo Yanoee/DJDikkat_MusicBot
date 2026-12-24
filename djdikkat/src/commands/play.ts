@@ -15,6 +15,11 @@ import type { QueueTrack } from '../lib/types.ts';
 import { MAX_QUEUE, slash, edit, requester, userLocale } from './shared.ts';
 import type { Command } from './shared.ts';
 import { syncNextTrack } from '../music/transitions.ts';
+import { applyQueueGuards } from '../music/queue-fair.ts';
+import { getV8Settings } from '../services/v8-settings.ts';
+import { getRoomStrictKaraoke } from '../music/stage-hub.ts';
+import { fetchLyrics } from '../music/lyrics.ts';
+import { evaluateKaraokeEligibility } from '../music/karaoke-eligibility.ts';
 
 // As the user types, Discord shows the top matches; picking one sends that
 // track's link to /play, so exactly that track plays.
@@ -66,8 +71,32 @@ export const play: Command = {
     if (peekState(guildId) !== state || state.disconnecting) return edit(interaction, 'voice.leaving');
     const available = MAX_QUEUE - state.queue.length;
     if (available <= 0) return edit(interaction, 'common.queue_full', { max: MAX_QUEUE });
-    const added = tracks.slice(0, available);
-    enqueueRequested(state, added.map((track): QueueTrack => ({ ...track, ...requester(interaction) })));
+    const reqMeta = requester(interaction);
+    const rawCandidates = tracks.slice(0, available).map((track): QueueTrack => ({ ...track, ...reqMeta }));
+    const guarded = applyQueueGuards(state.current, state.queue, rawCandidates, interaction.user.id, getV8Settings(guildId).guards);
+    if (!guarded.allowed.length && guarded.blockedReason) {
+      return edit(interaction, `guard.${guarded.blockedReason}`, { max: guarded.blockedLimit ?? 0 });
+    }
+    let added = guarded.allowed;
+
+    // Strict Karaoke Queue guard (only active when Host enabled it for a live Karaoke Event)
+    if (getRoomStrictKaraoke(guildId) && added.length > 0) {
+      const first = added[0]!;
+      const lyr = first.info.isStream ? null : await fetchLyrics(first.info.title, first.info.author ?? '', first.info.length);
+      const verdict = evaluateKaraokeEligibility(
+        { title: first.info.title, author: first.info.author ?? '', length: first.info.length, isStream: first.info.isStream, sourceName: first.info.sourceName },
+        lyr
+      );
+      if (!verdict.eligible) {
+        const msg = locale === 'tr'
+          ? '❌ **Bu sarki Karaoke icin uygun degil.** Aktif etkinlikte Siki Karaoke Sirasi acik. Senkron sozlu bir sarki sec veya `/karaoke random` kullan.'
+          : '❌ **This song is not for Karaoke.** Strict Karaoke Queue is enabled for the active event. Pick a song with synced lyrics or use `/karaoke random`.';
+        await interaction.editReply(msg).catch(() => {});
+        return;
+      }
+      added = [first];
+    }
+    enqueueRequested(state, added);
 
     // Idle: playNext() below posts the card for the new track.
     if (state.current) {

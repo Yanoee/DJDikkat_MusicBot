@@ -1,6 +1,6 @@
 {
   "name": "djdikkat",
-  "version": "7.2.1",
+  "version": "8.1.0",
   "description": "Free Discord music bot with a web panel, welcome cards and moderation",
   "type": "module",
   "main": "src/index.ts",

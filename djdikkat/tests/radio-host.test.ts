@@ -1,3 +1,4 @@
+import { speakSong, buildLine } from '../src/music/radio-lines.ts';
 // Radio host timing — `npm test`. A fake NodeLink player and a fake Flowery:
 // a greeting whose voice can't be loaded is tried once, and nothing (no
 // jingle, no ducking) plays without a voice. Each song waits for the host's
@@ -92,7 +93,7 @@ test('a greeting that can\'t be voiced is tried once, with no jingle and no duck
     state.current = null;
   }
   assert.deepEqual(triedOn, [1], 'greeting tried on the first song only');
-  assert.ok(!resolved.some(id => id.includes('/jingles/')), `no jingle loaded: ${resolved.join(' | ')}`);
+  assert.ok(!resolved.some(id => id.includes('jingles/')), `no jingle loaded: ${resolved.join(' | ')}`);
   assert.deepEqual(log, [], 'nothing played, the music never went down');
 });
 
@@ -105,4 +106,13 @@ test('radioResumed carries the song count over a restart', () => {
   assert.equal(radioSongCount(guildId), 42);
   resetRadio(guildId);
   assert.equal(radioSongCount(guildId), 0);
+});
+
+test('speakSong and buildLine never speak placeholder Unknown Title aloud', () => {
+  assert.deepEqual(speakSong('Unknown Title', 'Unknown Artist', 'en'), { title: '', artist: null });
+  assert.deepEqual(speakSong('icecast.audio', 'unknown', 'en'), { title: '', artist: null });
+  const enLine = buildLine('next', { song: { title: 'Unknown Title', author: 'Unknown Artist' } }, 'en');
+  assert.doesNotMatch(enLine, /unknown/i);
+  const trLine = buildLine('next', { song: { title: 'Unknown Title', author: 'Unknown Artist' } }, 'tr');
+  assert.doesNotMatch(trLine, /unknown/i);
 });

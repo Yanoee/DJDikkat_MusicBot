@@ -61,15 +61,15 @@ test('the log keeps 2 hours and a capped number of events', () => {
   assert.equal(log.since(0, T0 + 3 * 60 * MIN).starts, 1); // the old ones fell out
 });
 
-test('alarmDue: at least 15 failures in 10 min and at least half of the tries failing', () => {
+test('alarmDue: at least 6 failures in 10 min and at least half of the tries failing', () => {
   const h = (failures10m: number, starts10m: number) => ({
     starts10m, failures10m, starts60m: starts10m, failures60m: failures10m,
     ratio10m: starts10m + failures10m ? failures10m / (starts10m + failures10m) : null
   });
-  assert.equal(alarmDue(h(15, 15)), true);
-  assert.equal(alarmDue(h(30, 0)), true);
-  assert.equal(alarmDue(h(14, 0)), false);   // too few
-  assert.equal(alarmDue(h(15, 16)), false);  // under half
+  assert.equal(alarmDue(h(6, 6)), true);
+  assert.equal(alarmDue(h(12, 0)), true);
+  assert.equal(alarmDue(h(5, 0)), false);   // too few
+  assert.equal(alarmDue(h(6, 7)), false);   // under half
   assert.equal(alarmDue(h(0, 0)), false);
 });
 
@@ -107,4 +107,21 @@ test('alarmDue: ignores noise failures and single-guild spikes when multiple gui
   // Once Guild B also fails, alarm fires.
   log.add({ at: now - MIN, ok: false, source: 'youtube', reason: 'exception', guildId: 'B', noise: false });
   assert.equal(alarmDue(log.health(now)), true);
+});
+
+test('silent drops (replacesStart): cancel bogus starts and trigger alarm', () => {
+  const log = createPlaybackLog();
+  const now = T0 + 30 * MIN;
+  // 6 tracks start and then silently drop in 3s across 2 guilds
+  for (let i = 0; i < 6; i++) {
+    const g = i % 2 === 0 ? 'A' : 'B';
+    log.add({ at: now - MIN, ok: true, source: 'youtube', reason: null, guildId: g });
+    log.add({ at: now - MIN + 3000, ok: false, source: 'youtube', reason: 'dropped', guildId: g, noise: false, replacesStart: true });
+  }
+  const h = log.health(now);
+  assert.equal(h.starts10m, 0);
+  assert.equal(h.infraFailures10m, 6);
+  assert.equal(h.infraRatio10m, 1);
+  assert.equal(h.byReason10m?.dropped, 6);
+  assert.equal(alarmDue(h), true);
 });

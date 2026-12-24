@@ -19,6 +19,7 @@ import { tracksOf } from './search.ts';
 import { buildLine, isMilestone, sameArtist } from './radio-lines.ts';
 import type { LineData, LineKind, SongRef } from './radio-lines.ts';
 import { getArtist, getFact } from './trivia.ts';
+import { isFestive } from '../ui/festive.ts';
 import { jingleFor, JINGLE_MAX_MS } from './jingles.ts';
 import { upsertController } from '../ui/player-card.ts';
 import { getRadio, setRadioFeature } from '../services/features.ts';
@@ -62,7 +63,7 @@ const DUCK_VOLUME = 30;
 const MIX_VOLUME: Record<Radio['volume'], number> = { quiet: 0.77, normal: 0.92, loud: 1 };
 
 // Cadence (songs counted from the session's first one).
-const TRIVIA_EVERY = 10;
+const TRIVIA_EVERY = 5;
 const JINGLE_EVERY = 15;
 const LONG_SONG_MS = 8 * 60_000;  // songs this long can get a "long one" line
 
@@ -430,7 +431,7 @@ async function buildItem(guildId: string, state: GuildState, player: Player, n: 
     songRef(state, guildId, song, radio, locale, artistWait),
     prev ? songRef(state, guildId, prev, radio, locale, PREV_ARTIST_WAIT_MS) : null
   ]);
-  const data: LineData = { song: songData, avoid: h.lastLine, used: h.used };
+  const data: LineData = { song: songData, avoid: h.lastLine, used: h.used, festive: isFestive() };
   if (prevData) data.prev = prevData;
   if (song.autoplayFrom) data.seed = { title: song.autoplayFrom };
   let kind: LineKind = p.kind === 'normal' ? normalKind(song, prev, radio, data) : p.kind;

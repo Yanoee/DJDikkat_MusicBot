@@ -16,6 +16,7 @@
 </p>
 
 <p align="center">
+  <img src="https://img.shields.io/badge/Version-v8.1.0-b5651d?style=flat-square" alt="Version v8.1.0">
   <img src="https://img.shields.io/badge/Node.js-24+-3b82c4?style=flat-square&logo=nodedotjs&logoColor=white" alt="Node.js 24+">
   <img src="https://img.shields.io/badge/discord.js-14-3b82c4?style=flat-square&logo=discord&logoColor=white" alt="discord.js 14">
   <img src="https://img.shields.io/badge/TypeScript-strict-3b82c4?style=flat-square&logo=typescript&logoColor=white" alt="TypeScript, strict">
@@ -32,7 +33,7 @@
   <a href="#free-forever">Free forever</a>
 </p>
 
-**DJ DIKKAT** is a free Discord music bot. Type `/play`, and it plays YouTube, Spotify and SoundCloud with smooth DJ transitions, a radio host and autoplay that stays on your vibe. It comes with its own web panel, welcome cards and moderation basics.
+**DJ DIKKAT** is a free Discord music bot. Type `/play`, and it plays YouTube, YouTube Music, Spotify, Apple Music, Deezer, SoundCloud and 48+ live worldwide radio stations with smooth DJ transitions, synced lyrics, an interactive Karaoke & Party Stage, a radio host, free 24/7 mode and autoplay that stays on your vibe. It comes with its own web panel, welcome cards and moderation basics.
 
 No premium. No ads. No vote locks. Built by one person, free for everyone.
 
@@ -43,7 +44,7 @@ No premium. No ads. No vote locks. Built by one person, free for everyone.
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset=".github/readme/01-whats-new-dark.svg">
     <source media="(prefers-color-scheme: light)" srcset=".github/readme/01-whats-new-light.svg">
-    <img src=".github/readme/01-whats-new-dark.svg" alt="01 What's new in v7" width="100%">
+    <img src=".github/readme/01-whats-new-dark.svg" alt="01 What's new in v8.1" width="100%">
   </picture>
 </p>
 
@@ -55,16 +56,16 @@ No premium. No ads. No vote locks. Built by one person, free for everyone.
   </picture>
 </p>
 
-**v7.1: the music never stops.** Everything below is live, and all of it is free.
+**v8.1.0: Karaoke & Party Stage v2, Apple Music, Deezer, 48+ World Radio and Free 24/7.** Everything below is live, and all of it is free.
 
 | | |
 |:---:|---|
-| ⏯️ | **Music through restarts.** Updates and restarts no longer stop the music. Every server picks up the same song, at the same second, with its queue intact. |
-| 🎛️ | **DJ transitions.** Songs blend into each other with a crossfade of 0 to 12 seconds. Pause, skip and stop fade softly. Volume leveling keeps loud and quiet tracks even. On by default. |
-| ♾️ | **Smart autoplay.** Stays close to what you play instead of drifting away. The card tells you why a song was picked: *Autoplay · like [song]*. Your songs always go first. |
-| 📻 | **Radio host.** A radio-style voice between songs, in English or Turkish. It says what's next and who asked for it, shares real facts about the song and plays original jingles. Off by default. |
-| 🔍 | **Sharper search.** Finds the original over covers, nightcore and sped-up versions. Handles more link types: YouTube app, embed and Shorts links, SoundCloud and Spotify short links. |
-| 🖼️ | **Wider player card** with the song's cover blurred behind it, and a **redesigned web panel** with a server switcher, a mini player and a menu that works on phones. |
+| 🎤 | **Karaoke & Party Stage v2.** Launch private `/k/<slug>` events from the web panel with animated GIF Discord invite cards (editable live in place and deleted automatically when the show ends), automatic voice channel creation and cleanup, strict Karaoke song checking (`/karaoke check`, `/karaoke random`), Discord OAuth, single-tab session protection, custom pixel avatars, Crowd Hype Fever and live synced lyrics. |
+| 🎵 | **6 music sources + 48+ live radio stations.** Paste Apple Music, Deezer, YouTube, YouTube Music, Spotify or SoundCloud links directly into `/play` and playlist imports, or tune into 48+ verified worldwide radio stations with `/station` and the Web Panel Radio directory. |
+| 📝 | **Live synced lyrics & Liked Songs.** Follow scrolling synced lyrics in Discord (`/lyrics`) or the Web Panel, and press the Heart button on any player card to save songs straight into your server's pinned **Liked Songs** playlist. |
+| ⚖️ | **Free 24/7 mode, Fair Queue & Vote-to-Skip.** Stay in voice 24/7 with Smart Idle Saver, interleave songs fairly across listeners with round-robin Fair Queue, turn on Vote-to-Skip, set `/sleep` timers, jump with `/seek` and pin a button-based Song Request channel. |
+| ⏯️ | **The music never stops.** Updates and restarts resume the exact song at the exact second with every queue intact, alongside 0 to 12 second DJ crossfades, volume leveling, video-aware smart autoplay and an English/Turkish radio host. |
+| ❄️ | **Winter snow engine & offline support.** Interactive snow physics, accumulation, icicles and persistent controls on the website, plus a standalone offline page and automatic reconnect banner. |
 
 <br>
 
@@ -77,64 +78,56 @@ No premium. No ads. No vote locks. Built by one person, free for everyone.
   </picture>
 </p>
 
-### Playback
+### Playback & Radio
 
-- **Every source.** Search by name with live suggestions, or paste a YouTube, Spotify or SoundCloud link: tracks, albums, playlists and Spotify artists.
-- **One player card.** Artwork, a moving progress bar and one row of buttons. It reposts itself for each new song, so it never gets buried in chat.
-- **Smart search.** Forgives typos and works without Turkish letters: `baris manco` finds *Barış Manço*. AI-dubbed YouTube videos play their original audio.
-- **Loop and shuffle.** Loop one song or the whole queue. Shuffle any time.
-- **Queue of 25.** See what's next, reorder it, or jump to any song from the web panel.
+- **6 sources + 48+ worldwide stations.** Search by name with live suggestions, paste a YouTube, YouTube Music, Spotify, Apple Music, Deezer or SoundCloud link (tracks, albums, playlists and artists), or tune live radio with `/station`.
+- **One player card.** Artwork, a moving progress bar and one clean row of buttons including one-click **Like**. It reposts itself for each new song so it never gets buried in chat, and safely cleans up stale cards across stops and restarts.
+- **Smart search.** Forgives typos and works without Turkish letters: `baris manco` finds *Barış Manço*. Auto-dubbed YouTube videos play their original audio.
+- **Queue controls.** Loop one song or the whole queue, shuffle any time, jump to any timestamp with `/seek`, set an auto-leave `/sleep` timer, enable round-robin **Fair Queue**, or turn on **Vote-to-Skip** and **Free 24/7 Mode** (with Smart Idle Saver).
 - **Sound effects.** Bass boost, nightcore, vaporwave, slowed + reverb, 8D, karaoke, soft, treble and echo.
-- **Tidy.** Leaves after 5 quiet minutes or when the channel empties, and cleans up its card.
+- **Song Request channel.** Pin a permanent player with a button-based "Request a Song" modal in a dedicated `#music` channel (zero message-content intent required).
 
-### DJ transitions
+### Karaoke & Party Stage
 
-- **Crossfade** from 0 to 12 seconds. The default is 4.
-- **Soft fades** on pause, resume, skip, stop and seek. No more hard cuts.
-- **Volume leveling** plays every song at a similar volume.
-- Set it with `/transitions` or in the web panel. Saved per server.
+- **Clean event lifecycle.** Admins and DJs launch Karaoke Night or Party Stage events from the Web Panel with two editable titles, a selectable room theme, access rules (all members or specific roles) and optional automatic voice room creation with matching permissions.
+- **Animated GIF Discord invite cards.** Posted directly into chosen server channels, updated live in place whenever titles change, and automatically deleted alongside the temporary voice channel when the event ends.
+- **Verified Karaoke eligibility.** Strict Karaoke checks ensure random meme clips or non-lyrical videos are flagged cleanly, while `/karaoke random` picks verified sing-along hits with synced lyrics across Pop, Rock, Turkish Hits, 90s/2000s Throwbacks and Duets.
+- **Custom avatars & Crowd Hype.** Members sign in through Discord OAuth without needing Web Panel admin access, build and save a permanent pixel avatar (wardrobe, hairstyles, accessories and donor/vote cosmetics), join a single-session protected stage, dance, chat and trigger Crowd Hype Fever.
 
-### Smart autoplay
+### DJ transitions, Smart autoplay & Radio host
 
-- When the queue runs out, similar songs follow. Turn it on with `/autoplay`.
-- It only learns from songs **people** asked for, never from its own picks, so it can't wander off.
-- It checks YouTube's mixes first and makes sure each match really is that song.
-- Skip an autoplay pick early, and it steers away from songs like it.
+- **Crossfade** from 0 to 12 seconds (default 4 s), **soft fades** on pause, resume, skip, stop and seek, and **volume leveling** to keep loud and quiet tracks balanced. Configured via `/transitions` or the Web Panel.
+- **Smart autoplay.** Learns only from songs people asked for, checks YouTube mixes and related video graphs so music and long-form videos stay on topic, and steers away when you skip an autoplay pick early.
+- **Radio host.** Natural English and Turkish intros between tracks with real trivia (Spotify and Wikipedia) and original stock or custom jingles. Off until you turn it on with `/radio`.
 
-### Radio host
+### Playlists & Liked Songs
 
-- A short radio-style line over the start of a song: what's next, and who asked for it.
-- Written in English **and** in Turkish, not translated, so it sounds natural in both.
-- **Real trivia** about every 10 songs, from real sources only (Spotify and Wikipedia).
-- **Jingles:** our own original stingers, or your own YouTube or SoundCloud link.
-- Choose how often it talks and how loud. Off until you turn it on with `/radio`.
-
-### Playlists
-
-- Server playlists with up to 200 songs and their own covers, made in the web panel.
-- Import from YouTube, Spotify or SoundCloud.
-- Play one with `/playlist play`, or add the song that's playing with `/playlist add` or the card's button.
+- Server playlists with up to 200 songs and custom covers in the Web Panel.
+- One-click **Like** button on the Discord player card saves straight to your server's pinned **Liked Songs** playlist.
+- Import playlists from YouTube, Spotify, Apple Music, Deezer or SoundCloud.
+- Play any playlist with `/playlist play`, or add the current track with `/playlist add`.
 
 ### Web panel
 
-Type `/panel` in your server and the bot DMs you a one-time login link. It works once and expires in 10 minutes.
+Type `/panel` in your server and the bot DMs you a one-time login link (single-use, expires in 10 minutes).
 
-- **Player:** search, queue, skip and seek while you listen in Discord. Drag to reorder, click a song to play it now.
-- **Sound:** effects, autoplay, transitions and the radio host, side by side under the player.
-- **Stats:** plays per day and per hour, top tracks and top listeners.
-- **Settings:** the bot's language and your server's own player card colour.
+- **Player & Live Lyrics:** search, queue, skip, seek, drag to reorder and follow scrolling synced lyrics in real time.
+- **World Radio:** browse 48+ curated global stations with live online/offline status badges and 1-click tune, or search thousands of live streams.
+- **Karaoke Stage Console:** launch, edit titles live, manage auto voice rooms, switch themes and end events from one screen.
+- **Sound & Queue Guards:** audio effects, autoplay, DJ transitions, radio host, Free 24/7 mode, Fair Queue, Vote-to-Skip and Song Request channel setup.
+- **Stats & Settings:** plays per day and per hour, top tracks, top listeners, language and server player card colour.
 
-Server admins (**Manage Server**) always get in, and the bot checks again on every action.
+Server admins (**Manage Server**) always get in, and the bot checks permissions again on every action.
 
 ### Server tools
 
 <p align="center"><img src=".github/readme/welcome-card.png" alt="A welcome card for a new member" width="70%"></p>
 
-- **Welcome cards.** A picture card, a text message or both, in a channel and/or as a DM. Your colour, your background.
-- **Leave messages** and **auto-role** for new members, after membership screening.
-- **DJ role.** Everyone can play, pause and skip their own songs. The DJ role (and admins) can also stop, skip anyone's song, loop, shuffle, clear the queue and change the sound. Alone with the bot? Then you can do everything.
+- **Welcome cards.** A picture card, a text message or both, in a channel and/or as a DM, with your colour and background.
+- **Leave messages** and **auto-role** for new members after membership screening.
+- **DJ role.** Everyone can play, pause and skip their own songs. The DJ role and admins can also stop, skip anyone's song, loop, shuffle, clear the queue, change sound settings and host Karaoke events. Alone with the bot? Then you can do everything.
 - **Permissions.** Music channels, voice channels and rules for every command. Admins can never be locked out.
-- **Moderation basics.** A link blocker and a word filter built on Discord's own AutoMod, so they keep working even when the bot is offline.
+- **Moderation basics.** A link blocker and word filter built on Discord's own AutoMod, so they keep working even when the bot is offline.
 - **History and stats.** Top tracks, top listeners and your server's busiest hours.
 
 <br>
@@ -150,25 +143,33 @@ Server admins (**Manage Server**) always get in, and the bot checks again on eve
 
 | Command | Options | What it does |
 |---|---|---|
-| `/play` | `query` | Play a song by name (with live suggestions) or a YouTube / Spotify / SoundCloud link |
-| `/playlist play` | `name`, `shuffle` | Queue one of this server's playlists, in order or shuffled |
-| `/playlist add` | `name` | Add the song that's playing to a playlist |
-| `/pause` | | Pause or resume |
-| `/skip` | | Skip the current song |
+| `/play` | `query` | Play a song by name (with live suggestions) or a YouTube / Spotify / Apple Music / Deezer / SoundCloud link |
+| `/station` | `query` | Tune into 48+ curated worldwide radio stations or search live streams worldwide |
+| `/lyrics` | `query` | Show lyrics for the current song or any search query, with a direct link to the Karaoke Stage |
+| `/stage` | | Show the active Karaoke & Party Stage invite link or setup link for this server |
+| `/karaoke random` | `category` | Queue a verified Karaoke song with synced lyrics (`all`, `pop`, `rock`, `turkish`, `throwback`, `duets`) |
+| `/karaoke check` | | Check if the currently playing track is valid for Karaoke mode |
+| `/seek` | `time` | Jump to a timestamp in the playing track (for example `1:30` or `90`) |
+| `/sleep` | `minutes` | Schedule an auto-stop and voice disconnect timer (0 clears the timer) |
+| `/playlist play` | `name`, `shuffle` | Queue one of this server's playlists (including **Liked Songs**), in order or shuffled |
+| `/playlist add` | `name` | Add the song that's playing to a server playlist |
+| `/pause` | | Pause or resume playback |
+| `/skip` | | Skip the current song (respects Vote-to-Skip when enabled) |
 | `/queue` | | Show the queue, with who asked for each song |
-| `/filter` | `effect` | A sound effect: bass boost, nightcore, vaporwave, slowed + reverb, 8D, karaoke, soft, treble, echo. *Off* clears it |
-| `/autoplay` | `on` | Keep playing similar songs when the queue runs out. Leave it empty to switch |
-| `/transitions` | `on`, `crossfade` (0–12 s), `volume-leveling` | DJ transitions. No options shows the current settings |
-| `/radio` | `on`, `every`, `trivia`, `names`, `volume`, `jingles`, `jingle`, `test` | The radio host. `every`: every song, every 3, every 5 or the first song only. `jingle`: your own link, or `default`. `test`: hear a sample line now |
-| `/stop` | | Stop the music and clear the queue. The bot stays in voice |
+| `/filter` | `effect` | Audio effect: bass boost, nightcore, vaporwave, slowed + reverb, 8D, karaoke, soft, treble, echo. *Off* clears it |
+| `/autoplay` | `on` | Keep playing similar songs when the queue runs out. Leave empty to toggle |
+| `/transitions` | `on`, `crossfade` (0-12 s), `volume-leveling` | Configure DJ crossfades and volume leveling. No options shows current settings |
+| `/radio` | `on`, `every`, `trivia`, `names`, `volume`, `jingles`, `jingle`, `test` | Configure the English/Turkish radio host, frequency, trivia and jingles |
+| `/stop` | | Stop playback and clear the queue while staying in voice |
 | `/disconnect` | | Stop everything and leave the voice channel |
-| `/history` | | The server's recent plays, sent to your DMs |
+| `/history` | | Recent plays for this server, sent to your DMs |
 | `/stats` | | Top tracks and listeners for this server |
-| `/language` | `language` | Auto, English or Türkçe for the server's public messages. Needs **Manage Server** |
-| `/panel` | | A one-time login link to this server's web panel. Needs **Manage Server** or panel access |
-| `/health` | | The bot's health report, sent to your DMs. Needs **Administrator** |
+| `/language` | `language` | Auto, English or Türkçe for public messages. Needs **Manage Server** |
+| `/panel` | | Get a one-time login link to this server's web panel. Needs **Manage Server** or panel access |
+| `/health` | | Bot health report, sent to your DMs. Needs **Administrator** |
+| `/donate` | | Support DJ DIKKAT hosting costs (optional, nothing is paywalled) |
 
-**The player card's buttons:** pause / resume, skip, stop, loop (off, one song, the whole queue) and the queue view, with shuffle, clear, *Add to playlist* and a link to the web panel.
+**The player card's buttons:** pause / resume, skip, stop, loop (off, one song, the whole queue), one-click **Like** (saves to Liked Songs), and the queue view with shuffle, clear, *Add to playlist* and a link to the web panel.
 
 <br>
 
@@ -203,22 +204,22 @@ This repository is the bot itself, in [`djdikkat/`](djdikkat).
 ### Tech stack
 
 - **Node.js 24+** runs the TypeScript directly (type stripping, no build step). Strict types, no framework.
-- **discord.js 14** with Discord's newer message layout for the player and setup cards.
-- **NodeLink** streams the audio (Lavalink v4 API), driven through **Shoukaku 4**. Crossfade, fades, volume leveling and the radio host's voice layer are NodeLink features.
-- **Spotify Web API** resolves Spotify links. Radio trivia comes from Spotify and Wikipedia, and the host's voice from Flowery TTS.
-- **MariaDB** (through `mysql2`) keeps history, stats, playlists and server settings.
-- **@napi-rs/canvas** draws the player and welcome cards in the website's style.
+- **discord.js 14** with Discord Components v2 for the player, lyrics, setup, stage and donate cards.
+- **NodeLink** streams the audio (Lavalink v4 API), driven through **Shoukaku 4**. Crossfade, fades, volume leveling, multi-source resolution and the radio host's voice layer are NodeLink features.
+- **Spotify Web API, lrclib.net & radio-browser.info** power metadata, synced karaoke lyrics, trivia (with Wikipedia) and worldwide live radio search.
+- **MariaDB** (through `mysql2`) stores history, stats, playlists, v8 server settings, avatars and active Karaoke events.
+- **@napi-rs/canvas & ffmpeg** render the player cards, welcome cards and looping animated GIF Karaoke invite posters.
 
 | Folder | What's in it |
 |---|---|
-| `src/commands` | The slash commands |
-| `src/components`, `src/events` | Buttons, menus and Discord events |
-| `src/music` | Player, search, Spotify, autoplay, transitions, radio host, restart resume |
-| `src/services` | Database, settings, permissions, playlists, welcome cards, AutoMod |
-| `src/ui` | The cards: player, queue, stats, health, setup, welcome |
-| `src/i18n` | English and Turkish texts |
-| `src/internal` | The bot's private API for the website (localhost only, behind secrets) |
-| `tests` | `npm test`: search, autoplay, transitions, radio lines, texts and card rendering |
+| `src/commands` | All 23 slash commands (`/play`, `/lyrics`, `/stage`, `/karaoke`, `/station`, `/seek`, `/sleep`, etc.) |
+| `src/components`, `src/events` | Buttons, modals, menus and Discord lifecycle events |
+| `src/music` | Player, search, Spotify, autoplay, transitions, lyrics, karaoke catalog & eligibility, fair queue, vote-skip, radio stations, radio host, stage hub, restart resume |
+| `src/services` | Database, settings, v8 queue guards, permissions, playlists, welcome cards, AutoMod, votes |
+| `src/ui` | Player, queue, stats, health, setup, welcome, donate and animated GIF stage invite cards |
+| `src/i18n` | English and Turkish localization strings |
+| `src/internal` | The bot's localhost-only API for the website and web panel (behind shared secrets) |
+| `tests` | `npm test`: 329 tests covering search, autoplay, fair queue, transitions, card guards, radio host, lyrics and card rendering |
 
 ### Self-hosting
 
@@ -227,13 +228,15 @@ The easiest way to use DJ DIKKAT is to **[add it to your server](https://www.djd
 The code is open to read, learn from and run. It's not a one-click install, though: the website, the web panel and the database schema live outside this repo. To run the bot yourself you need:
 
 1. **Node.js 24** or newer.
-2. A **NodeLink** node. The bot talks the Lavalink v4 API, but it's built for NodeLink: transitions, the radio host, jingles and some effects only work there.
+2. A **NodeLink** node. The bot talks the Lavalink v4 API, but it's built for NodeLink: transitions, Apple Music / Deezer resolution, the radio host, jingles and some effects rely on it.
 3. A **MariaDB** database.
-4. A Discord bot token, and optionally a Spotify app for Spotify links.
+4. `ffmpeg` on `PATH` (optional, for animated GIF Karaoke Stage invite cards; falls back to static PNG if unavailable).
+5. A Discord bot token, and optionally a Spotify app for Spotify metadata and trivia.
 
 ```bash
 cd djdikkat
 npm ci
+npm run typecheck
 npm test
 npm start   # loads ../shared/.env if it exists
 ```
@@ -248,7 +251,7 @@ npm start   # loads ../shared/.env if it exists
 | `BOT_NODELINK_HOST`, `BOT_NODELINK_PORT`, `BOT_NODELINK_PASS` | Your NodeLink node |
 | `BOT_DB_USER`, `BOT_DB_PASS` | The MariaDB login |
 | `COMMON_PUBLIC_URL` | Your website's address, used in links |
-| `COMMON_PATREON_URL`, `COMMON_GITHUB_URL`, `COMMON_TOPGG_URL` | Links shown by the bot |
+| `COMMON_GITHUB_URL`, `COMMON_TOPGG_URL` | Links shown by the bot |
 | `OPS_BOT_ADMIN_SECRET` | Secret for the bot's private admin API |
 
 | Optional | What it's for |
@@ -257,6 +260,8 @@ npm start   # loads ../shared/.env if it exists
 | `BOT_SPOTIFY_ID`, `BOT_SPOTIFY_SECRET` | Spotify links and trivia |
 | `BOT_NODELINK_SECURE` | `true` for a TLS NodeLink connection |
 | `BOT_OWNER_IDS`, `BOT_TEST_GUILD_ID` | Who can use the bot during maintenance |
+| `COMMON_SUPPORT_GUILD_ID`, `SUPPORT_BOT_SECRET` | Community server 24/7 voice room & support bot requests |
+| `COMMON_DONATE_BTC`, `COMMON_DONATE_USDT_TRC20`, `COMMON_DONATE_USDT_BEP20` | Optional donation addresses for `/donate` |
 | `COMMON_DB_HOST`, `COMMON_DB_PORT`, `COMMON_DB_NAME` | Database address (defaults: local, 3306, `djdikkat`) |
 | `COMMON_BOT_INTERNAL_PORT`, `WEB_BOT_PANEL_SECRET` | The private API for a web panel |
 | `COMMON_APPS_DIR`, `COMMON_LOG_DIR` | Where the schema and logs live |
@@ -296,7 +301,7 @@ DJ DIKKAT is free and stays free. There is no premium tier, and there never will
 
 <p>
   <a href="https://www.djdikkat.com/donate"><img src="https://img.shields.io/badge/Donate_in_crypto-b5651d?style=for-the-badge&logo=bitcoin&logoColor=white" alt="Donate in crypto"></a>
-  <a href="https://www.djdikkat.com/vote"><img src="https://img.shields.io/badge/Vote_on_Top.gg-3b82c4?style=for-the-badge" alt="Vote on Top.gg"></a>
+  <a href="https://www.djdikkat.com/vote"><img src="https://img.shields.io/badge/Vote_on_Top.gg-3b82c4?style=for-the-badge&logo=discord&logoColor=white" alt="Vote on Top.gg"></a>
 </p>
 
 - ❤️ **[Donate](https://www.djdikkat.com/donate)**: nothing is ever required, and nothing is locked.

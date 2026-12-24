@@ -7,6 +7,7 @@
  * Author: Yanoee
  ************************************************************/
 import { createCanvas } from '@napi-rs/canvas';
+import { drawHollyCorner, drawSantaHat, drawSnow, drawStringLights, isFestive } from './festive.ts';
 import type { Image, SKRSContext2D } from '@napi-rs/canvas';
 import { C, MONO, SANS, fit } from './np-image.ts';
 import { decodeCapped, fetchImageBytes } from '../lib/image-fetch.ts';
@@ -150,6 +151,12 @@ export async function renderWelcome(card: WelcomeImage): Promise<Buffer> {
   ctx.fillText('DJ DIKKAT', WW - 28, WH - 24);
   ctx.textAlign = 'left';
 
+  if (isFestive()) {
+    drawSnow(ctx, WW, WH, `welcome:${card.name}`, 24);
+    drawStringLights(ctx, WW, 16);
+    drawHollyCorner(ctx, WW, 1.05);
+    drawSantaHat(ctx, AX, AY, AR);
+  }
   grain(ctx, WW, WH);
   return canvas.encode('png');
 }

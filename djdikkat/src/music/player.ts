@@ -1,3 +1,4 @@
+import { clearSleepTimer } from '../commands/v8-controls.ts';
 /************************************************************
  * DJ DIKKAT - Music Bot
  * Player plug
@@ -24,15 +25,17 @@ import { originalAudioTrackId } from './audio-track.ts';
 import { filterSet, isFilter } from './filters.ts';
 import type { FilterName } from './filters.ts';
 import {
-  avoidFor, noteRejected, pickSeeds, pickSimilar, playedKeys, recentKeys, refreshPlan, refreshRefusal, refreshWait, restorePicks, splitAutoplay
+  avoidFor, invalidateRecentCache, noteRejected, pickSeeds, pickSimilar, playedKeys, recentKeys, refreshPlan, refreshRefusal, refreshWait, restorePicks, splitAutoplay
 } from './autoplay.ts';
 import type { RefreshPlan } from './autoplay.ts';
 import { getAutoplay, setAutoplayFeature } from '../services/features.ts';
 import type { Autoplay } from '../services/features.ts';
 import { applyTransitions, syncNextTrack, forgetPreload, consumePreload, upNext, songStarting, songStarted, skipWithCrossfade } from './transitions.ts';
 import { onSongStart, cancelRadio, resetRadio, radioTick, radioResumed, radioSongCount } from './radio.ts';
-import { recordFailure, recordStart } from './health.ts';
+import { recordFailure, recordSilentDrop, recordStart } from './health.ts';
 import type { FailReason } from './health.ts';
+import { onStageTrackEnded, setRoomLyricsOffset } from './stage-hub.ts';
+import { query as dbQuery, background as dbBackground } from '../services/db.ts';
 import { t } from '../i18n/index.ts';
 
 /** What ensurePlayer needs from a slash-command or button interaction. */
@@ -122,6 +125,9 @@ function askEnd(state: GuildState, reason: EndReason): void {
   if (rec && rec.track === state.current) rec.asked = reason;
 }
 
+const SILENT_DROP_MIN_LEN_MS = 45_000;
+const SILENT_DROP_MAX_PLAYED_MS = 15_000;
+
 /** `track` stopped playing: write its listened time and end reason, once. */
 function endPlay(state: GuildState, track: QueueTrack | null, decide: (asked: EndReason | null) => EndReason): void {
   const rec = playRecords.get(state);
@@ -129,7 +135,16 @@ function endPlay(state: GuildState, track: QueueTrack | null, decide: (asked: En
   playRecords.delete(state);
   // A song whose audio never started has no row to close.
   if (!rec.id) return;
-  finishPlay(rec.id, listenedMs(rec.clock, Date.now(), rec.lengthMs), decide(rec.asked));
+  const listened = listenedMs(rec.clock, Date.now(), rec.lengthMs);
+  const reason = decide(rec.asked);
+  // Normal song (>= 45 s) ended as "finished" in under 15 s without skip/stop: silent stream drop.
+  if (reason === 'finished' && !track.info.isStream && rec.lengthMs != null && rec.lengthMs >= SILENT_DROP_MIN_LEN_MS && listened < SILENT_DROP_MAX_PLAYED_MS) {
+    recordSilentDrop(state.player?.guildId ?? 'unknown', { title: track.info.title, uri: track.info.uri, sourceName: track.info.sourceName }, listened, rec.lengthMs);
+  }
+  finishPlay(rec.id, listened, reason);
+  if (reason === 'finished' && state.player?.guildId) {
+    onStageTrackEnded(state.player.guildId);
+  }
 }
 
 async function updateVoiceChannelStatus(guildId: string, state: GuildState, text: string): Promise<void> {
@@ -241,6 +256,17 @@ function confirmStart(guildId: string, state: GuildState, track: QueueTrack): vo
   }
   // Radio host: counts the song and plans its line (1.5 s into the audio).
   onSongStart(guildId);
+  // Stage v2: count song on any active event & restore saved per-track karaoke sync offset
+  dbBackground(
+    dbQuery("UPDATE stage_events SET songs_played = songs_played + 1, last_activity_at = UTC_TIMESTAMP(3) WHERE guild_id = ? AND status = 'active'", [guildId]),
+    'stage songs_played'
+  );
+  const offKey = `${(track.info.author ?? '').toLowerCase()}::${track.info.title.toLowerCase()}`.slice(0, 160);
+  void dbQuery<{ offset_ms: number }[]>('SELECT offset_ms FROM karaoke_offsets WHERE song_key = ?', [offKey])
+    .then(rows => {
+      setRoomLyricsOffset(guildId, rows[0]?.offset_ms ?? 0);
+    })
+    .catch(() => {});
 }
 
 /**
@@ -842,6 +868,7 @@ function markStarted(guildId: string, state: GuildState, next: QueueTrack): void
   } else if (!state.loopQueue) state.autoplayRun += 1;
   // Autoplay doesn't pick it again, whether it plays or fails.
   state.played = [next, ...state.played].slice(0, AUTOPLAY_PLAYED);
+  invalidateRecentCache(guildId);
   playRecords.set(state, {
     track: next, id: null, clock: startClock(state.startedAt), lengthMs: knownLength(next.info.length, next.info.isStream), heard: false, asked: null
   });
@@ -1019,13 +1046,15 @@ export async function stopTrack(guildId: string, { jump = false } = {}): Promise
 export async function stopPlayback(guildId: string): Promise<void> {
   const state = getState(guildId);
   state.queue = [];
+  state.requested = [];          // Stop ends the session: old songs must not seed the next one
+  state.autoplayRun = 0;
   state.loopCurrent = false;
   state.loopQueue = false;
   state.autoplayHalted = true;   // Stop means stop, not "find something similar"
   state.autoplayStopped = false; // a person stopped it, not the stop-after limit
   cancelRadio(guildId);
   askEnd(state, 'stopped');
-  // The end event → playNext switches the card to idle.
+  // The end event -> playNext switches the card to idle.
   if (state.player && state.current) await state.player.stopTrack().catch(() => {});
 }
 
@@ -1033,6 +1062,10 @@ export async function stopPlayback(guildId: string): Promise<void> {
 export async function clearQueue(guildId: string): Promise<void> {
   const state = getState(guildId);
   state.queue = [];
+  // Drop older autoplay seeds so clearing the queue starts a fresh direction around the current song.
+  state.requested = state.current && state.current.requesterId && !state.current.autoplay
+    ? [{ track: state.current, at: state.startedAt || Date.now() }]
+    : [];
   void syncNextTrack(guildId);
   if (state.client) await upsertController(guildId, state);
 }
@@ -1048,13 +1081,14 @@ export async function disconnectGuild(guildId: string): Promise<void> {
   endPlay(state, state.current, asked => asked ?? 'stopped'); // /disconnect, last human left, kicked, recovery gave up
   const savedClient = state.client;
   const leftChannelId = state.voiceChannelId;
+  clearSleepTimer(guildId);
   resetRadio(guildId); // cut the host, and the next session starts counting (and greeting) again
 
   // finally: a throw mid-teardown must never leave disconnecting=true, which
   // would silently brick playback for this guild until the next restart.
   try {
     const { messageId, channelId } = getStatsMessage(guildId);
-    if (messageId && channelId) await deleteMessage(state.client, channelId, messageId);
+    if (messageId && channelId) await deleteMessage(state.client, channelId, messageId, { guildId });
     if (messageId || channelId) clearStatsMessage(guildId);
 
     if (state.player) {
@@ -1116,7 +1150,7 @@ export async function setFilter(guildId: string, name: FilterName | null): Promi
 
 // ── Autoplay ────────────────────────────────────────────────
 
-const AUTOPLAY_PLAYED = 5;       // songs started this session, kept so autoplay doesn't pick them again
+const AUTOPLAY_PLAYED = 25;      // songs started this session, kept so autoplay doesn't pick them again
 const AUTOPLAY_REQUESTED = 10;   // people-requested songs kept as seed candidates (pickSeeds takes the newest few)
 const AUTOPLAY_QUICK_SKIP_MS = 30_000; // an autoplay song skipped sooner than this was a bad pick
 // Autoplay keeps the queue topped up: once the last queued song has played a

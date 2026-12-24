@@ -1,3 +1,5 @@
+import { insertFair } from './queue-fair.ts';
+import { getV8Settings } from '../services/v8-settings.ts';
 /************************************************************
  * DJ DIKKAT - Music Bot
  * State manager
@@ -97,6 +99,13 @@ export function setCommandCooldownMs(ms: unknown): number {
 export function enqueueRequested(state: GuildState, tracks: QueueTrack[]): void {
   if (state.disconnecting) return; // the teardown empties the queue anyway; callers refuse before this
   const firstAuto = state.queue.findIndex(q => q.autoplay || q.seed);
+  const fair = getV8Settings(state.guildId).fairQueue.enabled;
+  if (fair) {
+    const human = firstAuto < 0 ? state.queue : state.queue.slice(0, firstAuto);
+    const tail = firstAuto < 0 ? [] : state.queue.slice(firstAuto);
+    state.queue = [...insertFair(human, tracks), ...tail];
+    return;
+  }
   if (firstAuto < 0) state.queue.push(...tracks);
   else state.queue.splice(firstAuto, 0, ...tracks);
 }
@@ -181,6 +190,7 @@ export function isLive(state: GuildState): boolean {
 export function armInactivity(state: GuildState, onTimeout: () => void): void {
   clearInactivity(state);
   if (!isLive(state)) return;
+  if (getV8Settings(state.guildId).stay247.enabled) return;
   state.inactivityUntil = Date.now() + INACTIVITY_MS;
   state.inactivityTimer = setTimeout(() => {
     state.inactivityTimer = null;

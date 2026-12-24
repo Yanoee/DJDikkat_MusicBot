@@ -4,7 +4,7 @@
  * Player-card controls, pagers and DM housekeeping buttons.
  * Author: Yanoee
  ************************************************************/
-import { ActionRowBuilder, MessageFlags, PermissionFlagsBits, StringSelectMenuBuilder } from 'discord.js';
+import { ActionRowBuilder, ButtonBuilder, ButtonStyle, MessageFlags, PermissionFlagsBits, StringSelectMenuBuilder } from 'discord.js';
 import type { ButtonInteraction, Client, StringSelectMenuInteraction } from 'discord.js';
 import { getState, peekState, clampCooldownMs } from '../music/state.ts';
 import type { GuildState } from '../music/state.ts';
@@ -24,7 +24,9 @@ import { t } from '../i18n/index.ts';
 import type { MessageKey, Vars } from '../i18n/index.ts';
 import { MAX_QUEUE, canControlPlayback, ephemeral, playlistAddDenial, requester, say, userLocale } from '../commands/shared.ts';
 import { denial } from '../services/access.ts';
-import { addToPlaylist, listPlaylists } from '../services/playlists.ts';
+import { addLikedSong, addToPlaylist, listPlaylists, TRACKS_PER_PLAYLIST } from '../services/playlists.ts';
+import { castSkipVote } from '../music/vote-skip.ts';
+import { config } from '../config.ts';
 import type { PermKey } from '../services/access.ts';
 import { syncNextTrack } from '../music/transitions.ts';
 import { buildDonateReply } from '../commands/donate.ts';
@@ -36,7 +38,7 @@ const BUTTON_PERM: Record<string, PermKey> = {
 };
 
 /** Buttons that act on the song the card shows: a press from an older card is told so (customId carries trackSeq). */
-const SONG_ACTIONS = new Set(['toggle', 'skip', 'loop', 'pladd']);
+const SONG_ACTIONS = new Set(['toggle', 'skip', 'loop', 'pladd', 'like']);
 
 /** Pure (tests/playback-rules.test.ts): a song button pressed on a card drawn for another song. Old cards without a seq still work. */
 export function stalePress(action: string, seqText: string | undefined, trackSeq: number): boolean {
@@ -223,14 +225,40 @@ export async function handleButton(interaction: ButtonInteraction): Promise<unkn
   state.textChannelId = interaction.channelId;
 
   switch (action) {
+    case 'like': {
+      if (!state.current) return followUp('common.nothing_playing');
+      const { result } = await addLikedSong(guildId, interaction.user.id, state.current);
+      if (result === 'added') void upsertController(guildId, state);
+      const key = result === 'added' ? 'like.added' : result === 'duplicate' ? 'like.duplicate' : result === 'full' ? 'like.full' : 'common.nothing_playing';
+      const openBtn = new ActionRowBuilder<ButtonBuilder>().addComponents(
+        new ButtonBuilder()
+          .setStyle(ButtonStyle.Link)
+          .setEmoji('❤️')
+          .setLabel(t(locale, 'like.open_panel'))
+          .setURL(`${config.publicUrl}/dashboard/${guildId}/playlists`)
+      );
+      return interaction.editReply({
+        content: t(locale, key, { title: state.current.info.title.slice(0, 80), max: TRACKS_PER_PLAYLIST }),
+        components: [openBtn]
+      });
+    }
+
     case 'toggle': {
       const paused = await togglePause(guildId); // also refreshes the card
       return followUp(paused == null ? 'common.nothing_playing' : paused ? 'pause.paused' : 'pause.resumed');
     }
-    case 'skip':
+    case 'skip': {
       if (!state.current) return followUp('common.nothing_playing');
-      await stopTrack(guildId); // the 'stopped' end event advances + reposts the card
-      return followUp('skip.done');
+      const vote = castSkipVote(interaction.guild, state, interaction.user.id);
+      if (vote.status === 'voted' || vote.status === 'already') {
+        void upsertController(guildId, state);
+        return followUp(vote.status === 'already' ? 'voteskip.already' : 'voteskip.voted', { votes: vote.votes, needed: vote.needed });
+      }
+      await stopTrack(guildId);
+      return vote.status === 'passed'
+        ? followUp('voteskip.passed', { votes: vote.votes, needed: vote.needed })
+        : followUp('skip.done');
+    }
 
     case 'clearqueue':
       await clearQueue(guildId); // also refreshes the card

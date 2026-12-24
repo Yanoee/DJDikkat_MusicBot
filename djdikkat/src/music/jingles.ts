@@ -17,12 +17,12 @@ import type { Radio } from '../services/features.ts';
 /** A server's own jingle is cut off after this, however long the link is. */
 export const JINGLE_MAX_MS = 10_000;
 
-const STOCK_DIR = '/home/apps/nodelink/local-music/jingles';
+const STOCK_PREFIX = 'local:jingles';
 const STOCK = ['dj-classic.wav', 'dj-electro.wav', 'dj-cinematic.wav'] as const;
 
-/** NodeLink identifiers of the stock jingles (absolute paths → NodeLink's local source). */
+/** NodeLink identifiers of the stock jingles (relative local:jingles/ paths for NodeLink local source). */
 export function stockJingles(): string[] {
-  return STOCK.map((file) => `${STOCK_DIR}/${file}`);
+  return STOCK.map((file) => `${STOCK_PREFIX}/${file}`);
 }
 
 // Same host list as isJingleUrl in services/features.ts (what /radio and the panel accept), so a saved link is never dropped here.

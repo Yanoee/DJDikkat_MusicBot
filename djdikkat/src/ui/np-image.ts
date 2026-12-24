@@ -12,6 +12,7 @@ import { createCanvas, GlobalFonts } from '@napi-rs/canvas';
 import type { Image, SKRSContext2D } from '@napi-rs/canvas';
 import { fileURLToPath } from 'node:url';
 import { decodeCapped, fetchImageBytes, shrink } from '../lib/image-fetch.ts';
+import { drawHollyCorner, drawSnow, drawStringLights, isFestive } from './festive.ts';
 
 const font = (file: string) => fileURLToPath(new URL(`../../assets/fonts/${file}`, import.meta.url));
 GlobalFonts.registerFromPath(font('RobotoCondensed-Regular.ttf'), 'Roboto Condensed');
@@ -324,6 +325,11 @@ export async function renderNowPlaying(np: NowPlayingImage, format: 'png' | 'web
     ctx.fillStyle = np.paused ? C.muted : '#ffffff';
     ctx.fillRect(kx2, by - k / 2, k, k);
     ctx.restore();
+  }
+  if (isFestive()) {
+    drawSnow(ctx, W, H, `np:${np.title}`, 26);
+    drawStringLights(ctx, W, 20);
+    drawHollyCorner(ctx, W, 0.92);
   }
   return format === 'webp' ? canvas.encode('webp', 88) : canvas.encode('png');
 }

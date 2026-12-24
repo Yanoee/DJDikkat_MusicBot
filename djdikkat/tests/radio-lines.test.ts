@@ -344,3 +344,31 @@ test('Turkish v2: many wordings, rotation, two-part lines, no unsure endings, no
   assert.match(said, /doksanlar/);
   assert.ok(!/classicrockfan/.test([...count('next', { song: { ...pf, artist: null } })].join(' ')));
 });
+
+test('trivia v2: formed, hit, and fresh facts render cleanly in EN and TR without digits in TR', () => {
+  const song = { title: 'Around the World', artist: 'Daft Punk' };
+  const samples: { kind: string; data: Record<string, string> }[] = [
+    { kind: 'formed', data: { artist: 'Daft Punk', year: '1993' } },
+    { kind: 'hit', data: { title: 'Around the World', artist: 'Daft Punk', reason: 'grammy' } },
+    { kind: 'hit', data: { title: 'Around the World', artist: 'Daft Punk', reason: 'popular' } },
+    { kind: 'fresh', data: { title: 'Around the World', artist: 'Daft Punk', year: '2026' } }
+  ];
+  for (const fact of samples) {
+    const en = buildLine('trivia', { song, fact }, 'en', () => 0.1);
+    const tr = buildLine('trivia', { song, fact }, 'tr', () => 0.1);
+    assert.ok(en.includes('Around the World'), en);
+    assert.ok(tr.includes('Around the World'), tr);
+    assert.ok(!/\d/.test(tr), 'TR line should not contain raw digits: ' + tr);
+  }
+});
+
+test('greetings: EN time-of-day and festive greetings work', () => {
+  const morning = new Date('2026-12-15T08:00:00Z');
+  const seen = new Set<string>();
+  for (let i = 0; i < 40; i++) {
+    seen.add(buildLine('greeting', { song: { title: 'Jingle Bells' }, server: 'Test', now: morning, festive: true, used: new Set() }, 'en', () => i / 40));
+  }
+  const all = [...seen].join(' ');
+  assert.ok(/Good morning/i.test(all), 'expected EN morning greeting');
+  assert.ok(/holiday|festive|Season/i.test(all), 'expected EN festive greeting');
+});

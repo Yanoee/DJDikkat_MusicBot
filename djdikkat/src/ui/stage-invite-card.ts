@@ -879,19 +879,15 @@ export async function createOrUpdateStageVoiceChannel(
   const cleanTitle = (opts.title || (opts.mode === 'karaoke' ? 'Karaoke Night' : 'Party Stage')).trim().slice(0, 88);
   const chanName = `${prefix} ${cleanTitle}`;
 
-  const overwrites: OverwriteResolvable[] = [
-    {
-      id: me.id,
-      allow: [
-        PermissionsBitField.Flags.ViewChannel,
-        PermissionsBitField.Flags.Connect,
-        PermissionsBitField.Flags.Speak,
-        PermissionsBitField.Flags.MoveMembers,
-        PermissionsBitField.Flags.MuteMembers,
-        PermissionsBitField.Flags.ManageChannels
-      ]
-    }
+  const botAllow = [
+    PermissionsBitField.Flags.ViewChannel,
+    PermissionsBitField.Flags.Connect,
+    PermissionsBitField.Flags.Speak,
+    PermissionsBitField.Flags.ManageChannels
   ];
+  if (me.permissions.has(PermissionsBitField.Flags.MoveMembers)) botAllow.push(PermissionsBitField.Flags.MoveMembers);
+  if (me.permissions.has(PermissionsBitField.Flags.MuteMembers)) botAllow.push(PermissionsBitField.Flags.MuteMembers);
+  const overwrites: OverwriteResolvable[] = [{ id: me.id, allow: botAllow }];
 
   if (opts.hostUserId && /^\d{17,20}$/.test(opts.hostUserId) && opts.hostUserId !== me.id) {
     overwrites.push({

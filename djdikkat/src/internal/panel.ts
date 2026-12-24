@@ -13,11 +13,11 @@ import { GatewayIntentBits, PermissionFlagsBits } from 'discord.js';
 import type { Client, Guild, GuildBasedChannel, GuildMember } from 'discord.js';
 import { LoadType } from 'shoukaku';
 import type { Track } from 'shoukaku';
-import { getState, peekState, getActiveVoiceCount, enqueueRequested } from '../music/state.ts';
+import { getState, peekState, getActiveVoiceCount, enqueueRequested, livePositionMs } from '../music/state.ts';
 import type { GuildState } from '../music/state.ts';
 import {
   pickNode, ensurePlayer, playNext, togglePause, toggleLoopMode, stopTrack, stopPlayback, clearQueue, resolveLinks, filterCooldown, setFilter, updateAutoplay,
-  refreshAutoplay
+  refreshAutoplay, seekTrack, setKaraokeVocalRemover, playKaraokeTrackSafely, restoreKaraokeSavedQueue
 } from '../music/player.ts';
 import { filterSpeed, isFilter } from '../music/filters.ts';
 import { fold, normalizeLink, playlistLink, search, suggest, tracksOf } from '../music/search.ts';
@@ -46,7 +46,7 @@ import { upsertController } from '../ui/player-card.ts';
 import { addLikedSong, isTrackLikedCached, warmLikedCache } from '../services/playlists.ts';
 import { fetchLyrics, peekOrWarmLyrics } from '../music/lyrics.ts';
 import { evaluateKaraokeEligibility } from '../music/karaoke-eligibility.ts';
-import { KARAOKE_CATEGORIES, isValidKaraokeCategory, pickRandomKaraokeCandidates, rememberKaraokePick } from '../music/karaoke-catalog.ts';
+import { KARAOKE_CATEGORIES, isValidKaraokeCategory, pickSmartKaraokeCandidates, browseKaraokeCatalog, findKaraokeSongById, rememberKaraokePick } from '../music/karaoke-catalog.ts';
 import type { KaraokeCategory } from '../music/karaoke-catalog.ts';
 import {
   assignStageSpotlight, clearStageRoom, getRoomStrictKaraoke, getStageRoomSnapshot, isStageEmote,
@@ -137,7 +137,10 @@ function metaView(client: Client, guild: Guild, viewerId: string) {
       viewAuditLog: !!me?.permissions.has(PermissionFlagsBits.ViewAuditLog),
       attachFiles: !!me?.permissions.has(PermissionFlagsBits.AttachFiles),
       manageRoles: !!me?.permissions.has(PermissionFlagsBits.ManageRoles),
-      manageGuild: !!me?.permissions.has(PermissionFlagsBits.ManageGuild)
+      manageGuild: !!me?.permissions.has(PermissionFlagsBits.ManageGuild),
+      manageChannels: !!me?.permissions.has(PermissionFlagsBits.ManageChannels),
+      moveMembers: !!me?.permissions.has(PermissionFlagsBits.MoveMembers),
+      administrator: !!me?.permissions.has(PermissionFlagsBits.Administrator)
     },
     features: getFeatures(guild.id),
     featureNeeds: featureNeeds(guild),
@@ -181,7 +184,7 @@ function stateView(guild: Guild, viewerId = '') {
     voiceChannel: channel?.isVoiceBased()
       ? { id: channel.id, name: channel.name, listeners: channel.members.filter(m => !m.user.bot).size }
       : null,
-    current: state?.current ? { ...trackView(state.current), positionMs: state.player?.position ?? 0 } : null,
+    current: state?.current ? { ...trackView(state.current), positionMs: livePositionMs(state) } : null,
     paused: state?.paused ?? false,
     loop: state ? loopMode(state) : 'off',
     filter: state?.filter ?? null,
@@ -357,7 +360,7 @@ export function buildPanelRoutes(client: Client<true>) {
         if (cur.info.isStream || !cur.info.isSeekable) return [400, { error: 'invalid' }];
         const ms = int(body.position);
         if (ms < 0 || ms > cur.info.length) return [400, { error: 'invalid' }];
-        await state.player.seekTo(ms);
+        await seekTrack(guild.id, ms);
         return done();
       }
       case 'filter': {
@@ -704,7 +707,7 @@ export function buildPanelRoutes(client: Client<true>) {
       return [200, { guilds }];
     }
 
-    const m = path.match(/^\/panel\/guild\/(\d{17,20})\/(state|action|member|meta|config|avatars|members|search|resolve|leave|stage|stage-emote|stage-profile|stage-leave|stage-authorize|stage-event-sync|stage-mic|stage-sync-offset|stage-random-karaoke|stage-kick|stage-request|lyrics|v8|stations)$/);
+    const m = path.match(/^\/panel\/guild\/(\d{17,20})\/(state|action|member|meta|config|avatars|members|search|resolve|leave|stage|stage-emote|stage-profile|stage-leave|stage-authorize|stage-event-sync|stage-mic|stage-sync-offset|stage-random-karaoke|stage-catalog|stage-vocal-mode|stage-queue-restore|stage-kick|stage-request|lyrics|v8|stations)$/);
     if (!m) return null;
     const guild = client.guilds.cache.get(m[1]!);
     if (!guild) return [404, { error: 'not_in_guild' }];
@@ -814,7 +817,7 @@ export function buildPanelRoutes(client: Client<true>) {
       }
       if (!state?.current) return [200, { found: false, synced: false, instrumental: false, trackName: '', artistName: '', lines: [], plain: '', source: null }];
       const info = state.current.info;
-      return [200, await fetchLyrics(info.title, info.author ?? '', info.isStream ? 0 : info.length)];
+      return [200, await fetchLyrics(info.title, info.author ?? '', info.isStream ? 0 : info.length, { encodedTrack: state.current.encoded, node: pickNode(client) })];
     }
 
     // Full live snapshot for Karaoke Stage
@@ -849,7 +852,7 @@ export function buildPanelRoutes(client: Client<true>) {
       }
 
       const lyr = cur && !cur.info.isStream
-        ? peekOrWarmLyrics(cur.info.title, cur.info.author ?? '', cur.info.length)
+        ? peekOrWarmLyrics(cur.info.title, cur.info.author ?? '', cur.info.length, { encodedTrack: cur.encoded, node: pickNode(client) })
         : null;
       const karaoke = evaluateKaraokeEligibility(
         cur ? {
@@ -874,8 +877,10 @@ export function buildPanelRoutes(client: Client<true>) {
         festive: isFestive(),
         playing: !!cur && !state?.paused,
         paused: !!state?.paused,
-        positionMs: cur ? Math.max(0, state?.player?.position ?? 0) : 0,
+        positionMs: cur ? livePositionMs(state) : 0,
         filter: state?.filter ?? null,
+        vocalRemover: !!state?.karaokeVocalRemover || state?.filter === 'karaoke',
+        savedQueueCount: state?.karaokeSavedSession ? (state.karaokeSavedSession.queue.length + (state.karaokeSavedSession.current ? 1 : 0)) : 0,
         track: cur ? {
           title: cur.info.title,
           artist: cur.info.author ?? '',
@@ -891,7 +896,7 @@ export function buildPanelRoutes(client: Client<true>) {
           artist: tr.info.author ?? ''
         })),
         listeners,
-        lyrics: karaoke.eligible ? lyr : (lyr ? { ...lyr, synced: false, lines: [] } : null),
+        lyrics: (karaoke.eligible || room.mode === 'party') ? lyr : (lyr ? { ...lyr, synced: false, lines: [] } : null),
         karaoke,
         categories: KARAOKE_CATEGORIES,
         room
@@ -964,9 +969,10 @@ export function buildPanelRoutes(client: Client<true>) {
 
       if (ended) {
         clearStageRoom(guild.id);
-        if (existingVcId) {
+        if (existingVcId && body.voiceChannelAuto !== false) {
           await deleteStageVoiceChannel(guild, existingVcId);
         }
+        await restoreKaraokeSavedQueue(guild.id).catch(() => {});
       } else {
         syncRoomEventConfig(guild.id, {
           mode: body.mode === 'party' ? 'party' : (body.mode === 'karaoke' ? 'karaoke' : undefined),
@@ -976,7 +982,10 @@ export function buildPanelRoutes(client: Client<true>) {
           lyricsOffsetMs: typeof body.lyricsOffsetMs === 'number' ? body.lyricsOffsetMs : undefined
         });
 
-        if (body.createVoiceChannel === true || existingVcId) {
+        if (typeof body.vocalRemover === 'boolean') {
+          await setKaraokeVocalRemover(guild.id, body.vocalRemover).catch(() => {});
+        }
+        if (body.createVoiceChannel === true || (existingVcId && body.voiceChannelAuto === true)) {
           voiceChannelResult = await createOrUpdateStageVoiceChannel({
             guild,
             title: str(body.title, 80) || 'Karaoke Night',
@@ -1070,13 +1079,18 @@ export function buildPanelRoutes(client: Client<true>) {
       const rawCat = str(body.category, 20);
       const cat: KaraokeCategory = isValidKaraokeCategory(rawCat) ? rawCat : 'all';
       const playNow = body.playNow === true;
-      const candidates = pickRandomKaraokeCandidates(guild.id, cat, 7);
+      const vocalRemover = body.vocalRemover !== false;
+      const songId = str(body.songId, 20);
+      const pickedExact = songId ? findKaraokeSongById(songId) : null;
+      const candidates = pickedExact
+        ? [pickedExact]
+        : pickSmartKaraokeCandidates(guild.id, { category: cat, locale: guildLocale(guild.id, guild), count: 8 });
 
       for (const pick of candidates) {
         const { tracks } = await search(id => node.rest.resolve(id), pick.query, 3, guild.id).catch(() => ({ tracks: [] }));
         const tr = tracks[0];
         if (!tr || !tr.info.uri) continue;
-        const lyr = await fetchLyrics(tr.info.title, tr.info.author ?? '', tr.info.length);
+        const lyr = await fetchLyrics(tr.info.title, tr.info.author ?? '', tr.info.length, { encodedTrack: tr.encoded, node });
         const verdict = evaluateKaraokeEligibility(
           { title: tr.info.title, author: tr.info.author ?? '', length: tr.info.length, isStream: tr.info.isStream, sourceName: tr.info.sourceName },
           lyr
@@ -1084,24 +1098,42 @@ export function buildPanelRoutes(client: Client<true>) {
         if (!verdict.eligible) continue;
 
         rememberKaraokePick(guild.id, pick.id);
-        const qt: QueueTrack = { ...tr, requesterId: member.id, requesterTag: member.user.tag };
+        const qt: QueueTrack = { ...tr, requesterId: member.id, requesterTag: member.user.tag, karaokePick: true };
         if (peekState(guild.id) !== state || state.disconnecting) return [409, { error: 'voice_leaving' }];
-        if (playNow) {
-          state.queue.unshift(qt);
-          if (state.current) await stopTrack(guild.id);
-          else await playNext(guild.id);
-        } else {
-          enqueueRequested(state, [qt]);
-          if (state.current) {
-            void syncNextTrack(guild.id);
-            await upsertController(guild.id, state);
-          } else {
-            await playNext(guild.id);
-          }
-        }
-        return [200, { ok: true, track: { title: tr.info.title, artist: pick.artist, category: pick.category, lines: lyr.lines.length } }];
+        const { savedQueue } = await playKaraokeTrackSafely(guild.id, qt, { playNow, vocalRemover });
+        return [200, {
+          ok: true,
+          savedQueue,
+          vocalRemover: !!state.karaokeVocalRemover || state.filter === 'karaoke',
+          track: { id: pick.id, title: tr.info.title, artist: pick.artist, category: pick.category, lines: lyr.lines.length }
+        }];
       }
       return [422, { error: 'no_karaoke_found' }];
+    }
+
+    // Browse verified Top 135+ Karaoke Catalog
+    if (method === 'GET' && m[2] === 'stage-catalog') {
+      const params = new URLSearchParams(query);
+      const songs = browseKaraokeCatalog({
+        category: params.get('category') ?? 'all',
+        q: params.get('q') ?? '',
+        lang: params.get('lang') ?? 'all',
+        limit: 160
+      });
+      return [200, { ok: true, categories: KARAOKE_CATEGORIES, total: songs.length, songs }];
+    }
+
+    // Live Toggle: Vocal Remover DSP vs Guide Vocals
+    if (method === 'POST' && m[2] === 'stage-vocal-mode') {
+      const enabled = body.enabled === true;
+      const vocalRemover = await setKaraokeVocalRemover(guild.id, enabled);
+      return [200, { ok: true, vocalRemover }];
+    }
+
+    // Restore protected non-karaoke queue saved before Karaoke Night took over
+    if (method === 'POST' && m[2] === 'stage-queue-restore') {
+      const res = await restoreKaraokeSavedQueue(guild.id);
+      return [200, { ok: true, ...res }];
     }
 
     // Immediate Kick removal from live stage-hub
@@ -1173,8 +1205,12 @@ export function buildPanelRoutes(client: Client<true>) {
         aura: typeof body.aura === 'string' ? body.aura : undefined,
         bubbleColor: typeof body.bubbleColor === 'string' ? body.bubbleColor : undefined,
         isVoter: !!body.isVoter,
+        voteCount: typeof body.voteCount === 'number' ? body.voteCount : 0,
+        isVip: !!body.isVip,
         isDonor: !!body.isDonor,
         donorTier: typeof body.donorTier === 'string' ? body.donorTier : null,
+        isPromoter: !!body.isPromoter,
+        hasAdWall: !!body.hasAdWall,
         x: typeof body.x === 'number' ? body.x : undefined,
         y: typeof body.y === 'number' ? body.y : undefined,
         seatId: body.seatId === null ? null : (typeof body.seatId === 'string' ? body.seatId : undefined),

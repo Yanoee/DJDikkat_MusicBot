@@ -38,6 +38,11 @@ export interface AvatarAppearance {
   bottomColor: string;
   shoes: string;
   shoeColor: string;
+  cape: string;
+  capeColor: string;
+  headgear: string;
+  headgearColor: string;
+  prop: string;
   accessories: string[];
 }
 
@@ -63,8 +68,12 @@ export interface StagePlayer {
   aura: string;
   bubbleColor: string;
   isVoter: boolean;
+  voteCount: number;
+  isVip: boolean;
   isDonor: boolean;
   donorTier: string | null;
+  isPromoter: boolean;
+  hasAdWall: boolean;
   x: number;
   y: number;
   seatId: string | null;
@@ -110,7 +119,8 @@ const VALID_EXPRESSIONS = new Set(['smile', 'grin', 'cool', 'surprised', 'sing',
 const VALID_HAIRS = new Set([
   'none',
   'w_long', 'w_bob', 'w_ponytail', 'w_buns', 'w_wavy', 'w_bangs',
-  'm_spiky', 'm_fade', 'm_slick', 'm_curly', 'm_messy', 'm_beanie'
+  'm_spiky', 'm_fade', 'm_slick', 'm_curly', 'm_messy', 'm_beanie',
+  'm_mohawk', 'm_mullet', 'm_afro', 'w_braids', 'w_wolfcut'
 ]);
 const VALID_FACIAL_HAIR = new Set(['none', 'stubble', 'mustache', 'beard', 'goatee', 'chin']);
 const VALID_TOPS = new Set([
@@ -119,7 +129,10 @@ const VALID_TOPS = new Set([
   'donor_royal', 'donor_cyber', 'donor_gold', 'donor_varsity'
 ]);
 const VALID_BOTTOMS = new Set(['underwear', 'jeans', 'shorts', 'skirt', 'joggers', 'cargo']);
-const VALID_SHOES = new Set(['barefoot', 'sneakers', 'boots', 'heels', 'slides', 'hightops']);
+const VALID_SHOES = new Set(['barefoot', 'sneakers', 'boots', 'heels', 'slides', 'hightops', 'gold_kicks', 'combat_boots', 'neon_highs', 'loafers']);
+const VALID_CAPES = new Set(['none', 'cape_royal', 'cape_shadow', 'cape_cyber', 'cape_gold']);
+const VALID_HEADGEAR = new Set(['none', 'crown_king', 'crown_diamond', 'balaclava', 'halo', 'devil_horns', 'cowboy_hat', 'street_cap', 'bucket_hat']);
+const VALID_PROPS = new Set(['none', 'prop_mic_gold', 'prop_blaster', 'prop_gold_pistol', 'prop_champagne', 'prop_bottle', 'prop_cocktail', 'prop_guitar', 'prop_glowstick', 'prop_cash', 'prop_rose']);
 const VALID_ACCESSORIES = new Set([
   'watch_silver', 'watch_gold', 'glasses_3d', 'sunglasses', 'headphones', 'gold_chain', 'backpack_penguin',
   'donor_crown', 'donor_wings', 'donor_visor'
@@ -165,6 +178,11 @@ const DEFAULT_APPEARANCE: AvatarAppearance = {
   bottomColor: '#2d3342',
   shoes: 'sneakers',
   shoeColor: '#f2f4f8',
+  cape: 'none',
+  capeColor: '#b51d2e',
+  headgear: 'none',
+  headgearColor: '#232734',
+  prop: 'none',
   accessories: []
 };
 
@@ -172,7 +190,46 @@ function safeHex(v: unknown, fallback: string): string {
   return typeof v === 'string' && /^#[0-9a-f]{6}$/i.test(v) ? v.toLowerCase() : fallback;
 }
 
-function sanitizeAppearance(raw: unknown, existing: AvatarAppearance | undefined, isDonor: boolean): AvatarAppearance {
+export interface StageEntitlements {
+  isVoter: boolean;
+  voteCount: number;
+  isVip: boolean;
+  isDonor: boolean;
+  isPromoter: boolean;
+  hasAdWall: boolean;
+}
+
+const ITEM_TIER: Record<string, 'free' | 'voter' | 'voter3' | 'vip' | 'donor' | 'promoter' | 'ad_wall'> = {
+  // Tops
+  donor_royal: 'donor', donor_cyber: 'donor', donor_gold: 'donor', donor_varsity: 'vip',
+  // Shoes
+  gold_kicks: 'donor', neon_highs: 'voter', combat_boots: 'ad_wall', loafers: 'free',
+  // Capes
+  cape_shadow: 'voter', cape_cyber: 'ad_wall', cape_royal: 'vip', cape_gold: 'donor',
+  // Headgear
+  street_cap: 'free', bucket_hat: 'free', cowboy_hat: 'voter', balaclava: 'ad_wall',
+  devil_horns: 'voter3', halo: 'vip', crown_king: 'donor', crown_diamond: 'promoter',
+  // Props
+  prop_glowstick: 'free', prop_rose: 'free', prop_bottle: 'voter', prop_cocktail: 'ad_wall',
+  prop_blaster: 'voter3', prop_guitar: 'vip', prop_champagne: 'vip', prop_mic_gold: 'promoter',
+  prop_cash: 'donor', prop_gold_pistol: 'donor',
+  // Accessories
+  donor_crown: 'donor', donor_wings: 'donor', donor_visor: 'vip'
+};
+
+function canUseItem(itemId: string, ent: StageEntitlements): boolean {
+  const tier = ITEM_TIER[itemId] ?? 'free';
+  if (tier === 'free') return true;
+  if (ent.isDonor) return true; // Donors unlock all cosmetics
+  if (tier === 'voter') return ent.isVoter || ent.voteCount >= 1 || ent.isVip || ent.isPromoter || ent.hasAdWall;
+  if (tier === 'voter3') return ent.voteCount >= 3 || ent.isVip || ent.isPromoter;
+  if (tier === 'ad_wall') return ent.hasAdWall || ent.isVoter || ent.isVip || ent.isPromoter;
+  if (tier === 'vip') return ent.isVip || ent.voteCount >= 5;
+  if (tier === 'promoter') return ent.isPromoter;
+  return false;
+}
+
+function sanitizeAppearance(raw: unknown, existing: AvatarAppearance | undefined, ent: StageEntitlements): AvatarAppearance {
   const base = existing ?? DEFAULT_APPEARANCE;
   if (!raw || typeof raw !== 'object') return { ...base, accessories: [...base.accessories] };
   const r = raw as Record<string, unknown>;
@@ -188,14 +245,23 @@ function sanitizeAppearance(raw: unknown, existing: AvatarAppearance | undefined
   const facialHair = typeof r.facialHair === 'string' && VALID_FACIAL_HAIR.has(r.facialHair) ? r.facialHair : base.facialHair;
 
   let top = typeof r.top === 'string' && VALID_TOPS.has(r.top) ? r.top : base.top;
-  if (top.startsWith('donor_') && !isDonor) top = 'tshirt';
+  if (!canUseItem(top, ent)) top = 'tshirt';
   const topColor = safeHex(r.topColor, base.topColor);
 
   const bottom = typeof r.bottom === 'string' && VALID_BOTTOMS.has(r.bottom) ? r.bottom : base.bottom;
   const bottomColor = safeHex(r.bottomColor, base.bottomColor);
 
-  const shoes = typeof r.shoes === 'string' && VALID_SHOES.has(r.shoes) ? r.shoes : base.shoes;
+  let shoes = typeof r.shoes === 'string' && VALID_SHOES.has(r.shoes) ? r.shoes : base.shoes;
+  if (!canUseItem(shoes, ent)) shoes = 'sneakers';
   const shoeColor = safeHex(r.shoeColor, base.shoeColor);
+  let cape = typeof r.cape === 'string' && VALID_CAPES.has(r.cape) ? r.cape : (base.cape ?? 'none');
+  if (cape !== 'none' && !canUseItem(cape, ent)) cape = 'none';
+  const capeColor = safeHex(r.capeColor, base.capeColor ?? '#b51d2e');
+  let headgear = typeof r.headgear === 'string' && VALID_HEADGEAR.has(r.headgear) ? r.headgear : (base.headgear ?? 'none');
+  if (headgear !== 'none' && !canUseItem(headgear, ent)) headgear = 'none';
+  const headgearColor = safeHex(r.headgearColor, base.headgearColor ?? '#232734');
+  let prop = typeof r.prop === 'string' && VALID_PROPS.has(r.prop) ? r.prop : (base.prop ?? 'none');
+  if (prop !== 'none' && !canUseItem(prop, ent)) prop = 'none';
 
   let accessories: string[] = base.accessories;
   if (Array.isArray(r.accessories)) {
@@ -203,18 +269,18 @@ function sanitizeAppearance(raw: unknown, existing: AvatarAppearance | undefined
     accessories = [];
     for (const item of r.accessories) {
       if (typeof item !== 'string' || !VALID_ACCESSORIES.has(item) || seen.has(item)) continue;
-      if (item.startsWith('donor_') && !isDonor) continue;
+      if (!canUseItem(item, ent)) continue;
       seen.add(item);
       accessories.push(item);
       if (accessories.length >= 4) break;
     }
-  } else if (!isDonor) {
-    accessories = accessories.filter(a => !a.startsWith('donor_'));
+  } else {
+    accessories = accessories.filter(a => canUseItem(a, ent));
   }
 
   return {
     body, skin, eyes, eyeColor, brows, expression, hair, hairColor, facialHair,
-    top, topColor, bottom, bottomColor, shoes, shoeColor, accessories
+    top, topColor, bottom, bottomColor, shoes, shoeColor, cape, capeColor, headgear, headgearColor, prop, accessories
   };
 }
 
@@ -424,8 +490,12 @@ export interface StagePlayerInput {
   aura?: string;
   bubbleColor?: string;
   isVoter?: boolean;
+  voteCount?: number;
+  isVip?: boolean;
   isDonor?: boolean;
   donorTier?: string | null;
+  isPromoter?: boolean;
+  hasAdWall?: boolean;
   x?: number;
   y?: number;
   seatId?: string | null;
@@ -439,12 +509,18 @@ export function upsertStagePlayer(guildId: string, input: StagePlayerInput): Sta
 
   const existing = r.players.get(input.id);
   const isDonor = !!input.isDonor;
-  const isVoter = !!input.isVoter || isDonor;
+  const voteCount = typeof input.voteCount === 'number' && Number.isFinite(input.voteCount) ? Math.max(0, Math.floor(input.voteCount)) : (existing?.voteCount ?? 0);
+  const isVip = !!input.isVip || isDonor || voteCount >= 5;
+  const isPromoter = !!input.isPromoter || isDonor;
+  const hasAdWall = !!input.hasAdWall || isDonor;
+  const isVoter = !!input.isVoter || voteCount >= 1 || isVip || isDonor || isPromoter;
   const donorTier = isDonor && typeof input.donorTier === 'string' && VALID_DONOR_TIERS.has(input.donorTier)
     ? input.donorTier
     : (isDonor ? 'supporter' : null);
 
-  const appearance = sanitizeAppearance(input.appearance, existing?.appearance, isDonor);
+  const appearance = sanitizeAppearance(input.appearance, existing?.appearance, {
+    isVoter, voteCount, isVip, isDonor, isPromoter, hasAdWall
+  });
 
   let aura = typeof input.aura === 'string' && VALID_AURAS.has(input.aura)
     ? input.aura
@@ -484,8 +560,12 @@ export function upsertStagePlayer(guildId: string, input: StagePlayerInput): Sta
     aura,
     bubbleColor,
     isVoter,
+    voteCount,
+    isVip,
     isDonor,
     donorTier,
+    isPromoter,
+    hasAdWall,
     x,
     y,
     seatId,

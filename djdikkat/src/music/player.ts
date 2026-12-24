@@ -9,7 +9,7 @@ import { Constants } from 'shoukaku';
 import type { LavalinkPlayer, Node, Player, Track, TrackEndEvent, TrackExceptionEvent, TrackStartEvent, TrackStuckEvent, UpdatePlayerOptions, WebSocketClosedEvent } from 'shoukaku';
 import { ChannelType, PermissionFlagsBits } from 'discord.js';
 import type { Client, Guild, GuildMember, User, VoiceBasedChannel } from 'discord.js';
-import { getState, peekState, clearInactivity, armInactivity, clearState, getActiveGuildIds, isLive } from './state.ts';
+import { getState, peekState, clearInactivity, armInactivity, clearState, getActiveGuildIds, isLive, syncPosition, livePositionMs } from './state.ts';
 import type { GuildState } from './state.ts';
 import { upsertController, removeController, repostController, deleteMessage } from '../ui/player-card.ts';
 import { recordHistory, finishPlay, getStatsMessage, clearStatsMessage } from '../services/memory.ts';
@@ -240,7 +240,7 @@ function confirmStart(guildId: string, state: GuildState, track: QueueTrack): vo
   rec.heard = true;
   rec.clock = startClock(Date.now(), state.paused);
   // Only songs a person asked for seed autoplay; a song coming round again (loop queue) moves to the front.
-  if (track.requesterId && !track.autoplay) {
+  if (track.requesterId && !track.autoplay && !track.karaokePick) {
     const same = (tr: QueueTrack) => tr.encoded === track.encoded || (!!track.info.uri && tr.info.uri === track.info.uri);
     state.requested = [{ track, at: state.startedAt }, ...state.requested.filter(r => !same(r.track))].slice(0, AUTOPLAY_REQUESTED);
   }
@@ -570,6 +570,7 @@ function attachPlayerListeners(guildId: string, state: GuildState, player: Playe
       // The start event got lost: audio moving from 0 counts as the start too.
       const rec = playRecords.get(state);
       const position = update?.state?.position;
+      if (typeof position === 'number' && Number.isFinite(position)) syncPosition(state, position);
       const age = Date.now() - state.startedAt;
       if (rec && !rec.heard && rec.track === state.current && typeof position === 'number' && update.state?.connected !== false
         && position >= START_FALLBACK_MS && age >= START_FALLBACK_MS && position <= age + 1000) {
@@ -859,6 +860,7 @@ function markStarted(guildId: string, state: GuildState, next: QueueTrack): void
   state.paused = false;
   state.trackSeq += 1;
   state.startedAt = Date.now();
+  syncPosition(state, 0, state.startedAt);
   state.autoplayHalted = false;
   // Stop after: a person's song starts the count again; autoplay songs coming
   // round in a looped queue were kept on purpose and don't count.
@@ -915,7 +917,10 @@ async function followAutoAdvance(guildId: string, state: GuildState, previous: Q
   // update (2 s); the card and panel drawn now would start from that. Ask.
   const player = state.player;
   const live = await player?.node.rest.getPlayer(guildId).catch(() => null) as RemotePlayer | null | undefined;
-  if (player && state.player === player) player.position = typeof live?.state?.position === 'number' ? live.state.position : 0;
+  if (player && state.player === player) {
+    player.position = typeof live?.state?.position === 'number' ? live.state.position : 0;
+    syncPosition(state, player.position);
+  }
   void syncNextTrack(guildId); // and the one after that
   await updateVoiceChannelStatus(guildId, state, buildVoiceStatusText(state, guildId));
   // Same card handling as a normal start: a replay redraws, a new song reposts.
@@ -987,6 +992,7 @@ async function replayCurrent(guildId: string): Promise<boolean> {
   state.paused = false;
   state.trackSeq += 1;
   state.startedAt = Date.now(); // the quick-end check of loop one song counts from here
+  syncPosition(state, 0, state.startedAt); // replay
 
   // true either way: on failure the reset already took care of the guild.
   if (!await playOrReset(guildId, state, state.current)) return true;
@@ -1001,8 +1007,10 @@ export async function togglePause(guildId: string): Promise<boolean | null> {
   if (!state.player || !state.current) return null;
   const paused = !state.paused;
   if (paused) cancelRadio(guildId); // a line never waits out a pause
+  const frozenPos = livePositionMs(state);
   await state.player.setPaused(paused);
   state.paused = paused; // only once NodeLink accepted it
+  syncPosition(state, frozenPos);
   const rec = playRecords.get(state);
   if (rec && rec.track === state.current) setClockPaused(rec.clock, paused, Date.now());
   await updateVoiceChannelStatus(guildId, state, buildVoiceStatusText(state, guildId));
@@ -1146,6 +1154,148 @@ export async function setFilter(guildId: string, name: FilterName | null): Promi
   state.filterPlayer = player;
   state.filterAt = Date.now();
   if (state.client) await upsertController(guildId, state);
+}
+
+/** Seek to a timestamp and immediately anchor the live lyric clock. */
+export async function seekTrack(guildId: string, ms: number): Promise<void> {
+  const state = getState(guildId);
+  if (!state.player || !state.current) throw new UserError('common.nothing_playing');
+  await state.player.seekTo(ms);
+  syncPosition(state, ms);
+}
+
+/**
+ * Enable or disable Karaoke DSP Vocal Removal without triggering user filter cooldown.
+ * Preserves the server's pre-karaoke filter in karaokeSavedSession when possible.
+ */
+export async function setKaraokeVocalRemover(guildId: string, enabled: boolean): Promise<boolean> {
+  const state = getState(guildId);
+  state.karaokeVocalRemover = enabled;
+  const player = state.player;
+  const target: FilterName | null = enabled
+    ? 'karaoke'
+    : (state.filter === 'karaoke' ? (state.karaokeSavedSession?.prevFilter ?? null) : state.filter);
+  if (player && state.current) {
+    const pos = livePositionMs(state);
+    await player.setFilters(filterSet(target)).catch(() => {});
+    if (state.player === player) {
+      state.filter = target;
+      state.filterPlayer = player;
+      syncPosition(state, pos);
+    }
+  } else {
+    state.filter = target;
+  }
+  return state.karaokeVocalRemover;
+}
+
+/** Snapshot the existing non-karaoke track & queue so Karaoke Mode never destroys it. */
+export function snapshotQueueForKaraoke(guildId: string): boolean {
+  const state = peekState(guildId);
+  if (!state || state.karaokeSavedSession) return false;
+  const hasNonKaraokeCurrent = !!state.current && !state.current.karaokePick;
+  const nonKaraokeQueue = state.queue.filter(q => !q.karaokePick);
+  if (!hasNonKaraokeCurrent && !nonKaraokeQueue.length) return false;
+  state.karaokeSavedSession = {
+    current: hasNonKaraokeCurrent ? state.current : null,
+    positionMs: hasNonKaraokeCurrent ? livePositionMs(state) : 0,
+    queue: nonKaraokeQueue.slice(),
+    prevFilter: state.filter === 'karaoke' ? null : state.filter,
+    savedAt: Date.now()
+  };
+  return true;
+}
+
+/**
+ * Queue or immediately play a verified Karaoke song WITHOUT destroying the existing queue
+ * or polluting normal Autoplay seeds.
+ */
+export async function playKaraokeTrackSafely(
+  guildId: string,
+  track: QueueTrack,
+  opts: { playNow?: boolean; vocalRemover?: boolean } = {}
+): Promise<{ savedQueue: boolean }> {
+  const state = getState(guildId);
+  const tagged: QueueTrack = { ...track, karaokePick: true };
+  let savedQueue = false;
+  if (opts.playNow) {
+    savedQueue = snapshotQueueForKaraoke(guildId);
+    if (opts.vocalRemover) state.karaokeVocalRemover = true;
+    if (state.karaokeVocalRemover && state.filter !== 'karaoke') {
+      state.filter = 'karaoke';
+      state.filterPlayer = null;
+    }
+    state.queue.unshift(tagged);
+    if (state.current) await stopTrack(guildId, { jump: true });
+    else await playNext(guildId);
+  } else {
+    // Place ahead of autoplay filler without touching queued user songs
+    const firstAuto = state.queue.findIndex(q => q.autoplay || q.seed);
+    if (firstAuto < 0) state.queue.push(tagged);
+    else state.queue.splice(firstAuto, 0, tagged);
+    if (state.current) {
+      void syncNextTrack(guildId);
+      await upsertController(guildId, state);
+    } else {
+      if (opts.vocalRemover) {
+        state.karaokeVocalRemover = true;
+        state.filter = 'karaoke';
+        state.filterPlayer = null;
+      }
+      await playNext(guildId);
+    }
+  }
+  return { savedQueue };
+}
+
+/** Restore the protected non-karaoke queue & clear the Karaoke vocal-remover filter. */
+export async function restoreKaraokeSavedQueue(guildId: string): Promise<{ restored: boolean; count: number }> {
+  const state = peekState(guildId);
+  if (!state) return { restored: false, count: 0 };
+  const snap = state.karaokeSavedSession;
+  state.karaokeSavedSession = null;
+  state.karaokeVocalRemover = false;
+
+  // Release vocal-remover filter cleanly
+  const targetFilter = snap?.prevFilter ?? (state.filter === 'karaoke' ? null : state.filter);
+  if (state.player && state.filter !== targetFilter) {
+    await state.player.setFilters(filterSet(targetFilter)).catch(() => {});
+    state.filter = targetFilter;
+    state.filterPlayer = state.player;
+  } else {
+    state.filter = targetFilter;
+  }
+
+  if (!snap) return { restored: false, count: 0 };
+
+  // Deduplicate and prepend saved queue ahead of any remaining filler
+  const seen = new Set<string>();
+  const merged: QueueTrack[] = [];
+  for (const tr of [...snap.queue, ...state.queue.filter(q => !q.karaokePick)]) {
+    const k = tr.encoded || tr.info.uri || tr.info.title;
+    if (seen.has(k)) continue;
+    seen.add(k);
+    merged.push(tr);
+  }
+  state.queue = merged;
+
+  if (snap.current && state.player && !state.disconnecting) {
+    state.queue.unshift(snap.current);
+    if (state.current) await stopTrack(guildId, { jump: true });
+    else await playNext(guildId);
+    if (snap.positionMs > 4000 && !snap.current.info.isStream) {
+      setTimeout(() => {
+        const cur = peekState(guildId);
+        if (cur?.player && cur.current?.encoded === snap.current?.encoded) {
+          void seekTrack(guildId, snap.positionMs).catch(() => {});
+        }
+      }, 900).unref?.();
+    }
+  } else if (state.current) {
+    void syncNextTrack(guildId);
+    await upsertController(guildId, state);
+  }
+  return { restored: true, count: snap.queue.length + (snap.current ? 1 : 0) };
 }
 
 // ── Autoplay ────────────────────────────────────────────────

@@ -6,15 +6,13 @@
  * Author: Yanoee
  ************************************************************/
 import { ActionRowBuilder, ButtonBuilder, ButtonStyle, ContainerBuilder, MessageFlags, SlashCommandBuilder, TextDisplayBuilder } from 'discord.js';
-import { enqueueRequested, getState, peekState } from '../music/state.ts';
-import { ensurePlayer, pickNode, playNext } from '../music/player.ts';
+import { getState, peekState } from '../music/state.ts';
+import { ensurePlayer, pickNode, playKaraokeTrackSafely } from '../music/player.ts';
 import { search } from '../music/search.ts';
 import { fetchLyrics } from '../music/lyrics.ts';
 import { evaluateKaraokeEligibility } from '../music/karaoke-eligibility.ts';
 import { isValidKaraokeCategory, pickRandomKaraokeCandidates, rememberKaraokePick } from '../music/karaoke-catalog.ts';
 import type { KaraokeCategory } from '../music/karaoke-catalog.ts';
-import { syncNextTrack } from '../music/transitions.ts';
-import { upsertController } from '../ui/player-card.ts';
 import { query } from '../services/db.ts';
 import { config } from '../config.ts';
 import { localizations, t } from '../i18n/index.ts';
@@ -145,6 +143,7 @@ export const karaoke: Command = {
           { name: 'Rock Anthems', value: 'rock' },
           { name: 'Turkish Hits', value: 'turkish' },
           { name: '90s / 2000s Throwbacks', value: 'throwback' },
+          { name: 'World & Latin', value: 'world' },
           { name: 'Duets & Party', value: 'duets' }
         )))
     .addSubcommand(sub => sub
@@ -218,13 +217,7 @@ export const karaoke: Command = {
         requesterId: interaction.user.id,
         requesterTag: interaction.user.tag
       };
-      enqueueRequested(state, [qt]);
-      if (state.current) {
-        void syncNextTrack(guild.id);
-        await upsertController(guild.id, state);
-      } else {
-        await playNext(guild.id);
-      }
+      await playKaraokeTrackSafely(guild.id, qt, { playNow: false });
       await interaction.editReply(isTr
         ? `🎤 Rastgele Karaoke Sarkisi eklendi: **${tr.info.title}** (${pick.artist})`
         : `🎤 Queued Random Karaoke Song: **${tr.info.title}** (${pick.artist})`);

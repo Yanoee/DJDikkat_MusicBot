@@ -8,10 +8,20 @@ import { getV8Settings } from '../services/v8-settings.ts';
  ************************************************************/
 import type { Client } from 'discord.js';
 import type { Player } from 'shoukaku';
+import { filterSpeed } from './filters.ts';
 import type { FilterName } from './filters.ts';
 import type { LastPlayed, QueueTrack } from '../lib/types.ts';
 
 /** What a NodeLink drop left behind: where the song was, so it can go on from there once NodeLink is back. */
+/** Snapshot of the non-karaoke queue preserved when Karaoke Mode plays a verified song. */
+export interface KaraokeSavedSession {
+  current: QueueTrack | null;
+  positionMs: number;
+  queue: QueueTrack[];
+  prevFilter: FilterName | null;
+  savedAt: number;
+}
+
 export interface Parked {
   track: QueueTrack | null;  // the song playing when the node dropped
   position: number;          // ms into it (Shoukaku's last update)
@@ -73,6 +83,12 @@ export interface GuildState {
   quickLoops: number;        // loop-one-song replays in a row that ended within 2 s
   joinedAt: number;          // our own join / rejoin: a voice close 4014 right after it is part of the move
   parked: Parked | null;     // NodeLink dropped: waiting for it to come back (music/player.ts)
+  // Authoritative real-time position anchor (eliminates 5-second Shoukaku freeze jumps for lyric sync)
+  positionMs: number;
+  positionUpdatedAt: number;
+  // Protected non-karaoke session snapshot & auto vocal-remover state
+  karaokeSavedSession: KaraokeSavedSession | null;
+  karaokeVocalRemover: boolean;
 }
 
 const guildState = new Map<string, GuildState>();
@@ -151,7 +167,11 @@ export function getState(guildId: string): GuildState {
       breakerNoticeAt: 0,
       quickLoops: 0,
       joinedAt: 0,
-      parked: null
+      parked: null,
+      positionMs: 0,
+      positionUpdatedAt: 0,
+      karaokeSavedSession: null,
+      karaokeVocalRemover: false
     };
     guildState.set(guildId, state);
   }
@@ -238,4 +258,29 @@ export function clearState(guildId: string): void {
   clearInactivity(state);
   clearIdleUiTimer(state);
   guildState.delete(guildId);
+}
+
+
+/** Anchor the player's real-time position clock (called on start, update, seek, pause, resume). */
+export function syncPosition(state: GuildState, ms: number, at = Date.now()): void {
+  state.positionMs = Math.max(0, Math.round(ms));
+  state.positionUpdatedAt = at;
+}
+
+/**
+ * Authoritative live playback position in milliseconds.
+ * Smoothly extrapolates between NodeLink's ~5s playerUpdate packets (accounting
+ * for pause state and timescale filter speed) so synced lyrics never jump backwards.
+ */
+export function livePositionMs(state: GuildState | undefined | null, now = Date.now()): number {
+  if (!state?.current) return 0;
+  const base = state.positionUpdatedAt > 0
+    ? state.positionMs
+    : Math.max(0, state.player?.position ?? 0);
+  if (state.paused) return base;
+  const elapsed = state.positionUpdatedAt > 0 ? Math.max(0, now - state.positionUpdatedAt) : 0;
+  const speed = filterSpeed(state.filter);
+  const est = Math.round(base + elapsed * speed);
+  const len = !state.current.info.isStream && state.current.info.length > 0 ? state.current.info.length : 0;
+  return len > 0 ? Math.min(len, est) : est;
 }

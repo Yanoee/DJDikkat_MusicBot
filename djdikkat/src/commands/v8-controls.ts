@@ -4,7 +4,7 @@
  * automatic sleep timer that stops playback and leaves VC.
  * Author: Yanoee
  ************************************************************/
-import { disconnectGuild } from '../music/player.ts';
+import { disconnectGuild, seekTrack } from '../music/player.ts';
 import { peekState } from '../music/state.ts';
 import { parseSeekTime } from '../music/queue-fair.ts';
 import { formatMs, upsertController } from '../ui/player-card.ts';
@@ -38,7 +38,7 @@ export const seek: Command = {
     const ms = parseSeekTime(interaction.options.getString('time', true));
     if (ms === null || ms < 0 || ms > state.current.info.length) return say(interaction, 'seek.invalid');
 
-    await state.player.seekTo(ms);
+    await seekTrack(interaction.guildId, ms);
     void upsertController(interaction.guildId, state);
     return say(interaction, 'seek.done', { time: formatMs(ms) });
   }

@@ -16,7 +16,7 @@
 </p>
 
 <p align="center">
-  <img src="https://img.shields.io/badge/Version-v8.1.0-b5651d?style=flat-square" alt="Version v8.1.0">
+  <img src="https://img.shields.io/badge/Version-v8.2.0-b5651d?style=flat-square" alt="Version v8.2.0">
   <img src="https://img.shields.io/badge/Node.js-24+-3b82c4?style=flat-square&logo=nodedotjs&logoColor=white" alt="Node.js 24+">
   <img src="https://img.shields.io/badge/discord.js-14-3b82c4?style=flat-square&logo=discord&logoColor=white" alt="discord.js 14">
   <img src="https://img.shields.io/badge/TypeScript-strict-3b82c4?style=flat-square&logo=typescript&logoColor=white" alt="TypeScript, strict">
@@ -44,7 +44,7 @@ No premium. No ads. No vote locks. Built by one person, free for everyone.
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset=".github/readme/01-whats-new-dark.svg">
     <source media="(prefers-color-scheme: light)" srcset=".github/readme/01-whats-new-light.svg">
-    <img src=".github/readme/01-whats-new-dark.svg" alt="01 What's new in v8.1" width="100%">
+    <img src=".github/readme/01-whats-new-dark.svg" alt="01 What's new in v8.2" width="100%">
   </picture>
 </p>
 
@@ -56,16 +56,16 @@ No premium. No ads. No vote locks. Built by one person, free for everyone.
   </picture>
 </p>
 
-**v8.1.0: Karaoke & Party Stage v2, Apple Music, Deezer, 48+ World Radio and Free 24/7.** Everything below is live, and all of it is free.
+**v8.2.0: Karaoke Stage Jumbotron, Sing-Along Scoring, 134-Hit Songbook, Wardrobe Unlocks & Faster Website.** Everything below is live, and music playback stays 100% free.
 
 | | |
 |:---:|---|
-| 🎤 | **Karaoke & Party Stage v2.** Launch private `/k/<slug>` events from the web panel with animated GIF Discord invite cards (editable live in place and deleted automatically when the show ends), automatic voice channel creation and cleanup, strict Karaoke song checking (`/karaoke check`, `/karaoke random`), Discord OAuth, single-tab session protection, custom pixel avatars, Crowd Hype Fever and live synced lyrics. |
-| 🎵 | **6 music sources + 48+ live radio stations.** Paste Apple Music, Deezer, YouTube, YouTube Music, Spotify or SoundCloud links directly into `/play` and playlist imports, or tune into 48+ verified worldwide radio stations with `/station` and the Web Panel Radio directory. |
-| 📝 | **Live synced lyrics & Liked Songs.** Follow scrolling synced lyrics in Discord (`/lyrics`) or the Web Panel, and press the Heart button on any player card to save songs straight into your server's pinned **Liked Songs** playlist. |
-| ⚖️ | **Free 24/7 mode, Fair Queue & Vote-to-Skip.** Stay in voice 24/7 with Smart Idle Saver, interleave songs fairly across listeners with round-robin Fair Queue, turn on Vote-to-Skip, set `/sleep` timers, jump with `/seek` and pin a button-based Song Request channel. |
-| ⏯️ | **The music never stops.** Updates and restarts resume the exact song at the exact second with every queue intact, alongside 0 to 12 second DJ crossfades, volume leveling, video-aware smart autoplay and an English/Turkish radio host. |
-| ❄️ | **Winter snow engine & offline support.** Interactive snow physics, accumulation, icicles and persistent controls on the website, plus a standalone offline page and automatic reconnect banner. |
+| 🎤 | **Concert Jumbotron, Vocal Remover & Mic Scoring.** Stage lyrics run on a drift-free 60 FPS clock with 4-beat countdown cues, a live **Vocals: REMOVED / GUIDE VOCALS** switch, and opt-in local browser microphone Sing-Along Pitch & Rhythm Scoring with a server Karaoke Leaderboard. |
+| 📚 | **134-Hit Worldwide Karaoke Songbook & Queue Protection.** Browse and queue 134 verified sing-along classics across Pop, Rock, Turkish, Throwbacks, World Hits and Duets (`/karaoke random`), while keeping your server queue and autoplay seeds protected. |
+| 👑 | **Expanded Pixel Wardrobe & Unlocks API.** 36 new semantic pixel items (capes, crowns, balaclavas, horns, hats, guitars, golden mics, champagne, party props, hairstyles and shoes), 22 hair colors, automatic Top.gg vote unlocks, VIP/Donor/Promoter tiers and an optional cosmetic Support Wall. |
+| 🛡️ | **Voice Room Permissions Fixed.** Updated default invite permissions (`Manage Channels` + `Move Members`), a 1-click **Update Bot Permissions** flow for existing servers, and a **Use Existing Voice Channel** selector for Karaoke events. |
+| 📝 | **5-Pass Synced Lyrics & Web Panel Lyrics Drawer.** Automatic tag stripping (Remastered, Official Video, Soundtrack) for accurate synced lyrics in Discord (`/lyrics`), Karaoke Stage and a click-to-seek Live Synced Lyrics drawer right under the Web Panel player. |
+| ⚡ | **Faster Website & 6 Sources + 48+ Radio.** Minified pre-compressed bundles, lazy-loaded images and idle-deferred snow engine startup alongside YouTube, YouTube Music, Spotify, Apple Music, Deezer, SoundCloud, 48+ live world radio stations, Free 24/7 mode, Fair Queue and Vote-to-Skip. |
 
 <br>
 
@@ -91,8 +91,8 @@ No premium. No ads. No vote locks. Built by one person, free for everyone.
 
 - **Clean event lifecycle.** Admins and DJs launch Karaoke Night or Party Stage events from the Web Panel with two editable titles, a selectable room theme, access rules (all members or specific roles) and optional automatic voice room creation with matching permissions.
 - **Animated GIF Discord invite cards.** Posted directly into chosen server channels, updated live in place whenever titles change, and automatically deleted alongside the temporary voice channel when the event ends.
-- **Verified Karaoke eligibility.** Strict Karaoke checks ensure random meme clips or non-lyrical videos are flagged cleanly, while `/karaoke random` picks verified sing-along hits with synced lyrics across Pop, Rock, Turkish Hits, 90s/2000s Throwbacks and Duets.
-- **Custom avatars & Crowd Hype.** Members sign in through Discord OAuth without needing Web Panel admin access, build and save a permanent pixel avatar (wardrobe, hairstyles, accessories and donor/vote cosmetics), join a single-session protected stage, dance, chat and trigger Crowd Hype Fever.
+- **Verified Karaoke Songbook & Queue Guard.** Strict Karaoke checks flag non-lyrical clips cleanly, while the interactive 134-hit Songbook and `/karaoke random` play verified sing-along hits across Pop, Rock, Turkish Hits, Throwbacks, World Hits and Duets with live Vocal Remover and automatic queue snapshot/restore.
+- **Concert Jumbotron, Mic Scoring & Custom Wardrobe.** Members sign in through Discord OAuth without needing Web Panel admin access, customize a permanent pixel avatar (wardrobe, capes, headgear, hand props, 22 hair colors and Top.gg/VIP/Donor/Promoter unlocks), sing along with opt-in local browser mic pitch/rhythm scoring and climb the server leaderboard.
 
 ### DJ transitions, Smart autoplay & Radio host
 
@@ -147,7 +147,7 @@ Server admins (**Manage Server**) always get in, and the bot checks permissions 
 | `/station` | `query` | Tune into 48+ curated worldwide radio stations or search live streams worldwide |
 | `/lyrics` | `query` | Show lyrics for the current song or any search query, with a direct link to the Karaoke Stage |
 | `/stage` | | Show the active Karaoke & Party Stage invite link or setup link for this server |
-| `/karaoke random` | `category` | Queue a verified Karaoke song with synced lyrics (`all`, `pop`, `rock`, `turkish`, `throwback`, `duets`) |
+| `/karaoke random` | `category` | Queue a verified Karaoke song with synced lyrics (`all`, `pop`, `rock`, `turkish`, `throwback`, `world`, `duets`) |
 | `/karaoke check` | | Check if the currently playing track is valid for Karaoke mode |
 | `/seek` | `time` | Jump to a timestamp in the playing track (for example `1:30` or `90`) |
 | `/sleep` | `minutes` | Schedule an auto-stop and voice disconnect timer (0 clears the timer) |
@@ -219,7 +219,7 @@ This repository is the bot itself, in [`djdikkat/`](djdikkat).
 | `src/ui` | Player, queue, stats, health, setup, welcome, donate and animated GIF stage invite cards |
 | `src/i18n` | English and Turkish localization strings |
 | `src/internal` | The bot's localhost-only API for the website and web panel (behind shared secrets) |
-| `tests` | `npm test`: 329 tests covering search, autoplay, fair queue, transitions, card guards, radio host, lyrics and card rendering |
+| `tests` | `npm test`: 332 tests covering search, autoplay, fair queue, transitions, card guards, radio host, lyrics, karaoke catalog and card rendering |
 
 ### Self-hosting
 
